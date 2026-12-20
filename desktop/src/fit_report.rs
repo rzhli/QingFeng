@@ -346,7 +346,7 @@ fn render(ui: &mut Ui, report_id: egui::Id, nodes: &[ReportNode], columns: &[Col
                             let top_w = estimate_section_width(ui.ctx(), report_id, &nodes[ws..upper_end]).max(min_top_w);
                             let whole_id = ui.make_persistent_id(("outline", nodes[ws].id));
                             let mut whole_open = true;
-                            let card_w = 320.0_f32;
+                            let card_w = 288.0_f32;
                             let gap = 10.0_f32;
                             // Estimate how many rows of leverage plots fit within the exact vertical height
                             // of the left Whole Model upper section (Effect Summary + Actual by Predicted).
@@ -454,8 +454,8 @@ fn render(ui: &mut Ui, report_id: egui::Id, nodes: &[ReportNode], columns: &[Col
                                 });
                             }
                         } else if !leverage_ranges.is_empty() {
-                            let card_w = 325.0_f32;
-                            let gap = 12.0_f32;
+                            let card_w = 288.0_f32;
+                            let gap = 10.0_f32;
                             let avail_w = (ui.clip_rect().width() - 36.0).max(card_w);
                             let cols = (((avail_w + gap) / (card_w + gap)).floor() as usize)
                                 .clamp(1, leverage_ranges.len().clamp(1, 4));

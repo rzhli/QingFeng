@@ -355,7 +355,7 @@ pub fn show(ui: &mut Ui, id_key: egui::Id, meta: &Value, max_width: f32) -> bool
         });
 
     let plot_w = match kind {
-        "effect_leverage" => max_width.min(310.0).max(240.0),
+        "effect_leverage" => max_width.min(278.0).max(220.0),
         "actual_by_predicted" => max_width.min(355.0).max(270.0),
         _ => max_width.min(410.0).max(280.0),
     };
