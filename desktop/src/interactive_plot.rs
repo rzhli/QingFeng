@@ -24,6 +24,8 @@ struct PlotState {
     editing: EditTarget,
     edit_buf: String,
     focus_edit: bool,
+    custom_w: Option<f32>,
+    custom_h: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,19 +354,23 @@ pub fn show(ui: &mut Ui, id_key: egui::Id, meta: &Value, max_width: f32) -> bool
             editing: EditTarget::None,
             edit_buf: String::new(),
             focus_edit: false,
+            custom_w: None,
+            custom_h: None,
         });
 
-    let plot_w = match kind {
+    let default_plot_w = match kind {
         "effect_leverage" => max_width.min(278.0).max(220.0),
         "actual_by_predicted" => max_width.min(355.0).max(270.0),
         _ => max_width.min(410.0).max(280.0),
     };
-    let plot_h = match kind {
+    let default_plot_h = match kind {
         "effect_leverage" => 168.0_f32,
         "actual_by_predicted" => 225.0_f32,
         "residual_normal_quantile" => 235.0_f32,
         _ => 175.0_f32,
     };
+    let plot_w = state.custom_w.unwrap_or(default_plot_w).clamp(180.0, 780.0);
+    let plot_h = state.custom_h.unwrap_or(default_plot_h).clamp(110.0, 560.0);
 
     let has_title = !state.title.trim().is_empty() || state.editing == EditTarget::Title;
     let top_pad = if has_title { 24.0_f32 } else { 8.0_f32 };
@@ -416,11 +422,23 @@ pub fn show(ui: &mut Ui, id_key: egui::Id, meta: &Value, max_width: f32) -> bool
         Pos2::new(plot_rect.left(), outer_rect.top()),
         Pos2::new(plot_rect.right(), plot_rect.top()),
     );
+    let grip_rect = Rect::from_min_max(
+        Pos2::new(
+            (plot_rect.right() - 14.0).max(plot_rect.left()),
+            (plot_rect.bottom() - 14.0).max(plot_rect.top()),
+        ),
+        plot_rect.right_bottom(),
+    );
 
-    // Interactions: canvas pan/zoom, X-axis drag/stretch, Y-axis drag/stretch
+    // Interactions: canvas pan/zoom, X-axis drag/stretch, Y-axis drag/stretch, bottom-right resize grip
     let canvas_resp = ui.interact(
         plot_rect,
         state_id.with("canvas"),
+        Sense::click_and_drag(),
+    );
+    let grip_resp = ui.interact(
+        grip_rect,
+        state_id.with("resize_grip"),
         Sense::click_and_drag(),
     );
     let x_axis_resp = ui.interact(
@@ -441,7 +459,9 @@ pub fn show(ui: &mut Ui, id_key: egui::Id, meta: &Value, max_width: f32) -> bool
         None
     };
 
-    if canvas_resp.hovered() {
+    if grip_resp.hovered() || grip_resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+    } else if canvas_resp.hovered() {
         ui.ctx().set_cursor_icon(if canvas_resp.dragged() {
             egui::CursorIcon::Grabbing
         } else {
@@ -458,11 +478,21 @@ pub fn show(ui: &mut Ui, id_key: egui::Id, meta: &Value, max_width: f32) -> bool
         ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
     }
 
+    if grip_resp.dragged_by(egui::PointerButton::Primary) {
+        let d = grip_resp.drag_delta();
+        state.custom_w = Some((plot_w + d.x).clamp(180.0, 780.0));
+        state.custom_h = Some((plot_h + d.y).clamp(110.0, 560.0));
+    }
+    if grip_resp.double_clicked() {
+        state.custom_w = None;
+        state.custom_h = None;
+    }
+
     // Pan / stretch axes
     let dx_per_px = (state.x_max - state.x_min) / plot_rect.width().max(1.0) as f64;
     let dy_per_px = (state.y_max - state.y_min) / plot_rect.height().max(1.0) as f64;
 
-    if canvas_resp.dragged_by(egui::PointerButton::Primary) {
+    if canvas_resp.dragged_by(egui::PointerButton::Primary) && !grip_resp.dragged() {
         let d = canvas_resp.drag_delta();
         let shift_x = -(d.x as f64) * dx_per_px;
         let shift_y = (d.y as f64) * dy_per_px;
@@ -585,6 +615,11 @@ pub fn show(ui: &mut Ui, id_key: egui::Id, meta: &Value, max_width: f32) -> bool
             st.x_max = st.default_x.1;
             st.y_min = st.default_y.0;
             st.y_max = st.default_y.1;
+            ui.close();
+        }
+        if ui.button(t("Reset Size", "恢复默认大小")).clicked() {
+            st.custom_w = None;
+            st.custom_h = None;
             ui.close();
         }
         if ui.button(t("Reset Titles", "恢复默认标题")).clicked() {
@@ -745,6 +780,29 @@ pub fn show(ui: &mut Ui, id_key: egui::Id, meta: &Value, max_width: f32) -> bool
         Stroke::new(1.0_f32, border_col),
         egui::StrokeKind::Inside,
     );
+
+    // Subtle bottom-right resize grip indicator
+    let grip_col = if grip_resp.hovered() || grip_resp.dragged() {
+        Color32::from_rgb(65, 115, 200)
+    } else if dark {
+        Color32::from_gray(115)
+    } else {
+        Color32::from_gray(170)
+    };
+    for k in 0..3 {
+        let off = 2.5 + k as f32 * 3.5;
+        painter.line_segment(
+            [
+                Pos2::new(plot_rect.right() - off, plot_rect.bottom() - 1.5),
+                Pos2::new(plot_rect.right() - 1.5, plot_rect.bottom() - off),
+            ],
+            Stroke::new(1.0_f32, grip_col),
+        );
+    }
+    grip_resp.on_hover_text(t(
+        "Drag to resize · Double-click to reset size",
+        "拖动右下角放大/缩小 · 双击恢复默认大小",
+    ));
 
     // X ticks
     if !tick_x.is_empty() && tick_x.len() == tick_labels.len() {
