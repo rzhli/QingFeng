@@ -359,9 +359,9 @@ fn render(ui: &mut Ui, report_id: egui::Id, nodes: &[ReportNode], columns: &[Col
                                 .unwrap_or(620.0)
                                 .max(300.0);
                             let header_h = ui.spacing().interact_size.y + 8.0;
-                            let body_budget_h = (left_upper_h - header_h).max(260.0);
-                            let est_card_h = 278.0_f32;
-                            let max_rows = ((body_budget_h / est_card_h).floor() as usize).max(1);
+                            let body_budget_h = (left_upper_h - header_h).max(240.0);
+                            let est_card_h = 244.0_f32;
+                            let max_rows = (((body_budget_h + 24.0) / est_card_h).floor() as usize).max(1);
                             let n_lev = leverage_ranges.len();
                             let cols = if n_lev == 0 {
                                 1
@@ -475,6 +475,19 @@ fn render(ui: &mut Ui, report_id: egui::Id, nodes: &[ReportNode], columns: &[Col
                         }
                         for &(cs, ce) in &extra_ranges {
                             render(ui, report_id, nodes, columns, paths, textures, cs, ce, response, busy, action, missing_plots);
+                        }
+                    } else if layout == "fit_effect" {
+                        // Skip the redundant "Leverage Plot" sub-outline directly under each effect
+                        // card so more rows of leverage plots fit cleanly beside Actual by Predicted.
+                        let mut c = i + 1;
+                        while c < next {
+                            let c_tail = subtree_end(nodes, c, next);
+                            if nodes[c].kind == "outline" && nodes[c].text == "Leverage Plot" {
+                                render(ui, report_id, nodes, columns, paths, textures, c + 1, c_tail, response, busy, action, missing_plots);
+                            } else {
+                                render(ui, report_id, nodes, columns, paths, textures, c, c_tail, response, busy, action, missing_plots);
+                            }
+                            c = c_tail;
                         }
                     } else {render(ui, report_id, nodes, columns, paths, textures, i + 1, next, response, busy, action, missing_plots);}
                 });

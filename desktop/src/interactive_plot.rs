@@ -360,7 +360,7 @@ pub fn show(ui: &mut Ui, id_key: egui::Id, meta: &Value, max_width: f32) -> bool
         _ => max_width.min(410.0).max(280.0),
     };
     let plot_h = match kind {
-        "effect_leverage" => 190.0_f32,
+        "effect_leverage" => 168.0_f32,
         "actual_by_predicted" => 225.0_f32,
         "residual_normal_quantile" => 235.0_f32,
         _ => 175.0_f32,
