@@ -1387,14 +1387,15 @@ impl FormulaEditor {
             };
             let body_h = (ui.available_height() - footer_h - status_h - 14.0).max(240.0);
             let total_w = ui.available_width();
-            let func_w = (total_w * 0.17).clamp(145.0, 230.0);
-            let cols_w = (total_w * 0.21).clamp(170.0, 270.0);
-            let expr_w = (total_w - func_w - cols_w - 24.0).max(260.0);
+            let func_w = (total_w * 0.17).clamp(145.0, 220.0);
+            let cols_w = (total_w * 0.21).clamp(165.0, 260.0);
+            let expr_w = (total_w - func_w - cols_w - 30.0).max(200.0);
 
             let catalog = self.source["catalog"].as_array().cloned().unwrap_or_default();
             let columns = self.source["columns"].as_array().cloned().unwrap_or_default();
 
             ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 // Pane 1: Function categories
                 ui.allocate_ui_with_layout(
                     egui::vec2(func_w, body_h),
@@ -1616,8 +1617,11 @@ impl FormulaEditor {
                                 .stroke(Stroke::new(1.0_f32, Color32::from_gray(185)))
                                 .inner_margin(egui::Margin::same(10))
                                 .show(ui, |ui| {
+                                    let inner_w = (expr_w - 22.0).max(160.0);
+                                    ui.set_max_width(inner_w);
                                     egui::ScrollArea::both()
                                         .id_salt("formula_structured_canvas")
+                                        .max_width(inner_w)
                                         .min_scrolled_height(canvas_h - 20.0)
                                         .max_height(canvas_h - 20.0)
                                         .auto_shrink([false, false])
@@ -1634,10 +1638,16 @@ impl FormulaEditor {
                                         });
                                 });
                             if self.imported_formula {
-                                ui.weak(t(
-                                    "Imported cached formula (click [m × n] matrix chips to inspect; switch to Source Text to edit).",
-                                    "导入的缓存公式（点击 [m × n] 矩阵块可展开查看；切换至“表达式源码”可编辑）。",
-                                ));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(t(
+                                            "Imported cached formula (click [m × n] matrix chips to inspect; switch to Source Text to edit).",
+                                            "导入的缓存公式（点击 [m × n] 矩阵块可展开查看；切换至“表达式源码”可编辑）。",
+                                        ))
+                                        .weak(),
+                                    )
+                                    .wrap(),
+                                );
                             }
                         } else {
                             let id = ui.id().with("formula_expression");
@@ -1705,34 +1715,38 @@ impl FormulaEditor {
             }
 
             ui.separator();
-            ui.horizontal(|ui| {
-                let valid = !self.name.trim().is_empty() && !self.formula.trim().is_empty();
-                if ui.add_enabled(valid, egui::Button::new(t("Preview", "预览"))).clicked() {
-                    self.close_after_apply = false;
-                    self.preview_open = true;
-                    action = Some(false);
-                }
-                ui.label(t("Random seed", "随机种子"));
-                if ui.add(egui::DragValue::new(&mut self.seed).range(0..=i32::MAX as u32)).changed() {
-                    self.changed();
-                }
-                if self.applied {
-                    ui.label(t("Formula saved.", "公式已保存。"));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(valid, egui::Button::new(t("Apply", "应用"))).clicked() {
+            ui.allocate_ui_with_layout(
+                egui::vec2(total_w, 26.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let valid = !self.name.trim().is_empty() && !self.formula.trim().is_empty();
+                    if ui.add_enabled(valid, egui::Button::new(t("Preview", "预览"))).clicked() {
                         self.close_after_apply = false;
-                        action = Some(true);
+                        self.preview_open = true;
+                        action = Some(false);
                     }
-                    if ui.button(t("Cancel", "取消")).clicked() {
-                        close = true;
+                    ui.label(t("Random seed", "随机种子"));
+                    if ui.add(egui::DragValue::new(&mut self.seed).range(0..=i32::MAX as u32)).changed() {
+                        self.changed();
                     }
-                    if ui.add_enabled(valid, egui::Button::new(t("OK", "确定"))).clicked() {
-                        self.close_after_apply = true;
-                        action = Some(true);
+                    if self.applied {
+                        ui.label(t("Formula saved.", "公式已保存。"));
                     }
-                });
-            });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(valid, egui::Button::new(t("Apply", "应用"))).clicked() {
+                            self.close_after_apply = false;
+                            action = Some(true);
+                        }
+                        if ui.button(t("Cancel", "取消")).clicked() {
+                            close = true;
+                        }
+                        if ui.add_enabled(valid, egui::Button::new(t("OK", "确定"))).clicked() {
+                            self.close_after_apply = true;
+                            action = Some(true);
+                        }
+                    });
+                },
+            );
         });
 
         if stale {
