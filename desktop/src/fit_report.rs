@@ -415,7 +415,7 @@ fn render(ui: &mut Ui, report_id: egui::Id, nodes: &[ReportNode], columns: &[Col
                                             ui.strong(group_title);
                                         })
                                         .body(|ui| {
-                                            let render_grid = |ui: &mut Ui, action: &mut Option<Action>, missing_plots: &mut Vec<usize>| {
+                                            let mut render_grid = |ui: &mut Ui, action: &mut Option<Action>, missing_plots: &mut Vec<usize>| {
                                                 for row_chunk in leverage_ranges.chunks(cols) {
                                                     ui.horizontal_top(|ui| {
                                                         ui.spacing_mut().item_spacing.x = gap;
