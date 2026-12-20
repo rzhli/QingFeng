@@ -348,8 +348,8 @@ fn render(ui: &mut Ui, report_id: egui::Id, nodes: &[ReportNode], columns: &[Col
                             let mut whole_open = true;
                             let card_w = 325.0_f32;
                             let gap = 12.0_f32;
-                            let viewport_w = ui.clip_rect().width();
-                            let right_w = (viewport_w - top_w - 56.0).max(card_w);
+                            let viewport_w = ui.ctx().content_rect().width();
+                            let right_w = (viewport_w - top_w - 72.0).max(card_w);
                             let cols = if leverage_ranges.is_empty() {
                                 1
                             } else {
@@ -514,7 +514,16 @@ fn effect_summary(ui: &mut Ui, report_id: egui::Id, node: &ReportNode, columns: 
     let mut order: Vec<_> = (0..node.rows.len()).collect();
     order.sort_by(|a,b|number(&node.rows[*b],log_col).total_cmp(&number(&node.rows[*a],log_col)));
     let max = node.rows.iter().map(|r|number(r,log_col)).filter(|v|v.is_finite()).fold(2.0_f64, f64::max) * 1.08;
-    let row_terms: Vec<Vec<String>> = {
+    let excl_key = egui::Id::new(("fit_excluded_effects", response));
+    let mut excluded_terms: Vec<Vec<String>> = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<Vec<Vec<String>>>(excl_key))
+        .unwrap_or_default();
+    let mut selected_excluded: HashSet<usize> = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<HashSet<usize>>(id.with("selected_excluded")))
+        .unwrap_or_default();
+    let active_row_terms: Vec<Vec<String>> = {
         let from_meta: Vec<Vec<String>> = node.meta["effect_terms"]
             .as_array()
             .into_iter()
@@ -540,6 +549,10 @@ fn effect_summary(ui: &mut Ui, report_id: egui::Id, node: &ReportNode, columns: 
                 .collect()
         }
     };
+    // Drop any excluded effect that is now back in the active model.
+    excluded_terms.retain(|et| !active_row_terms.contains(et));
+    selected_excluded.retain(|&idx| idx < excluded_terms.len());
+    let row_terms = active_row_terms;
     let mut any_contained = false;
     let src_hdr = t("Source", "源");
     let lw_hdr = if fdr { "FDR LogWorth" } else { "LogWorth" };
@@ -553,6 +566,10 @@ fn effect_summary(ui: &mut Ui, report_id: egui::Id, node: &ReportNode, columns: 
         if let Some(s) = row.first() {
             es_w0 = es_w0.max(measure_text(ui, s, false) + btn_pad);
         }
+    }
+    for et in &excluded_terms {
+        let lbl = format!("{} ({})", et.join("*"), t("Excluded", "已排除"));
+        es_w0 = es_w0.max(measure_text(ui, &lbl, false) + btn_pad);
     }
     egui::ScrollArea::horizontal()
         .id_salt(("effect_summary_scroll", node.id))
@@ -578,7 +595,10 @@ fn effect_summary(ui: &mut Ui, report_id: egui::Id, node: &ReportNode, columns: 
                         })
                         .inner;
                     if hit.clicked() {
-                        if !ui.input(|i|i.modifiers.ctrl || i.modifiers.command) {selected.clear();}
+                        if !ui.input(|i|i.modifiers.ctrl || i.modifiers.command) {
+                            selected.clear();
+                            selected_excluded.clear();
+                        }
                         if !selected.insert(effect_index) {selected.remove(&effect_index);}
                     }
                     num_cell(ui, format!("{:.3}", number(row,log_col)), es_w1);
@@ -614,6 +634,36 @@ fn effect_summary(ui: &mut Ui, report_id: egui::Id, node: &ReportNode, columns: 
                     num_cell(ui, ptxt, es_w3);
                     ui.end_row();
                 }
+                for (ei, et) in excluded_terms.iter().enumerate() {
+                    let is_sel = selected_excluded.contains(&ei);
+                    let lbl = format!("{} ({})", et.join("*"), t("Excluded", "已排除"));
+                    let hit = egui::Frame::NONE
+                        .fill(if is_sel { ui.visuals().selection.bg_fill } else { label_cell_fill(ui) })
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.set_width(es_w0);
+                            ui.selectable_label(is_sel, RichText::new(&lbl).italics().weak())
+                        })
+                        .inner;
+                    if hit.clicked() {
+                        if !ui.input(|i| i.modifiers.ctrl || i.modifiers.command) {
+                            selected.clear();
+                            selected_excluded.clear();
+                        }
+                        if !selected_excluded.insert(ei) {
+                            selected_excluded.remove(&ei);
+                        }
+                    }
+                    weak_num_cell(ui, ".", es_w1);
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(4, 1))
+                        .show(ui, |ui| {
+                            ui.set_width(es_w2 - 8.0);
+                            ui.allocate_exact_size(egui::vec2(96.0, 17.0), egui::Sense::hover());
+                        });
+                    weak_num_cell(ui, ".", es_w3);
+                    ui.end_row();
+                }
             });
         });
     // 0 = closed, 1 = inline Add (starts empty, appends to current_terms on Commit), 2 = inline Edit Model (starts with current_terms, replaces on Commit)
@@ -644,8 +694,22 @@ fn effect_summary(ui: &mut Ui, report_id: egui::Id, node: &ReportNode, columns: 
         }
     };
     ui.horizontal(|ui| {
-        if ui.add_enabled(!busy && !selected.is_empty() && selected.len()<node.rows.len(),egui::Button::new(RichText::new(t("Delete","删除")).underline()).frame(false)).clicked() {
-            *action = Some(Action {response:response.into(),delete:true,effects:selected.iter().cloned().collect(),..Default::default()});
+        let can_remove_active = !selected.is_empty() && selected.len() < node.rows.len();
+        let can_remove = !busy && (can_remove_active || !selected_excluded.is_empty());
+        if ui.add_enabled(can_remove, egui::Button::new(RichText::new(t("Remove","移除")).underline()).frame(false)).clicked() {
+            if !selected_excluded.is_empty() {
+                let mut keep = Vec::new();
+                for (idx, et) in excluded_terms.iter().enumerate() {
+                    if !selected_excluded.contains(&idx) {
+                        keep.push(et.clone());
+                    }
+                }
+                excluded_terms = keep;
+                selected_excluded.clear();
+            }
+            if can_remove_active {
+                *action = Some(Action {response:response.into(),delete:true,effects:selected.iter().cloned().collect(),..Default::default()});
+            }
         }
         if ui.add_enabled(!busy,egui::Button::new(RichText::new(t("Add","添加")).underline()).frame(false)).clicked() {
             if inline_mode == 1 {
@@ -667,6 +731,58 @@ fn effect_summary(ui: &mut Ui, report_id: egui::Id, node: &ReportNode, columns: 
                     d.insert_temp(id.with("draft_effects"), current_terms.clone());
                     d.insert_temp(id.with("sel_effs"), HashSet::<usize>::new());
                 });
+            }
+        }
+        let restoring = !selected_excluded.is_empty() && selected.is_empty();
+        let excl_label = if restoring {
+            t("Include", "恢复")
+        } else {
+            t("Exclude", "排除")
+        };
+        let can_exclude = !busy && (restoring || can_remove_active);
+        if ui.add_enabled(can_exclude, egui::Button::new(RichText::new(excl_label).underline()).frame(false)).clicked() {
+            if restoring {
+                let mut next_effects = current_terms.clone();
+                let mut remaining_excl = Vec::new();
+                for (idx, et) in excluded_terms.iter().enumerate() {
+                    if selected_excluded.contains(&idx) {
+                        if !next_effects.contains(et) {
+                            next_effects.push(et.clone());
+                        }
+                    } else {
+                        remaining_excl.push(et.clone());
+                    }
+                }
+                excluded_terms = remaining_excl;
+                selected_excluded.clear();
+                *action = Some(Action {
+                    response: response.into(),
+                    edit_effects: Some(next_effects),
+                    ..Default::default()
+                });
+            } else if can_remove_active {
+                for (row_i, row) in node.rows.iter().enumerate() {
+                    let _ = row;
+                    let eff_idx = node.meta["effect_indices"]
+                        .as_array()
+                        .and_then(|v| v.get(row_i))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or((row_i + 1) as u64) as usize;
+                    if selected.contains(&eff_idx) {
+                        if let Some(term) = row_terms.get(row_i) {
+                            if !term.is_empty() && !excluded_terms.contains(term) {
+                                excluded_terms.push(term.clone());
+                            }
+                        }
+                    }
+                }
+                *action = Some(Action {
+                    response: response.into(),
+                    delete: true,
+                    effects: selected.iter().cloned().collect(),
+                    ..Default::default()
+                });
+                selected.clear();
             }
         }
         ui.checkbox(&mut fdr,"FDR");
@@ -1105,7 +1221,12 @@ fn effect_summary(ui: &mut Ui, report_id: egui::Id, node: &ReportNode, columns: 
             d.insert_temp(id.with("degree"), degree);
         });
     }
-    ui.ctx().data_mut(|d|{d.insert_temp(id.with("fdr"),fdr);d.insert_temp(id.with("selected"),selected);});
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(id.with("fdr"), fdr);
+        d.insert_temp(id.with("selected"), selected);
+        d.insert_temp(id.with("selected_excluded"), selected_excluded);
+        d.insert_temp(excl_key, excluded_terms);
+    });
     if any_contained {
         ui.small(t(
             "('^' denotes effects with containing effects above them)",

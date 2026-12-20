@@ -98,7 +98,7 @@ fn fit_report_horizontal_panels_fdr_delete_and_edit() {
     let x=probe.output.shapes.iter().find_map(|s|match &s.shape {
         egui::Shape::Text(t) if t.galley.text()=="x" && t.pos.x<400.0 => Some(t.galley.rect.translate(t.pos.to_vec2()).center()), _=>None,
     }).unwrap();probe.click(&mut app,Tab::Report,x);
-    let delete=probe.modal_text("Delete").center();probe.click(&mut app,Tab::Report,delete);
+    let remove=probe.modal_text("Remove").center();probe.click(&mut app,Tab::Report,remove);
     let req=requests.try_recv().unwrap();assert_eq!(req["op"],"fit_model_delete");assert_eq!(req["effect_indices"],native!([1]));
     app.busy=false;app.pending.clear();for _ in 0..3 {probe.draw(&mut app,Tab::Report,vec![]);}
     let edit=probe.modal_text("Edit").center();probe.click(&mut app,Tab::Report,edit);
