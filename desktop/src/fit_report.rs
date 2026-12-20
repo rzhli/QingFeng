@@ -346,21 +346,33 @@ fn render(ui: &mut Ui, report_id: egui::Id, nodes: &[ReportNode], columns: &[Col
                             let top_w = estimate_section_width(ui.ctx(), report_id, &nodes[ws..upper_end]).max(min_top_w);
                             let whole_id = ui.make_persistent_id(("outline", nodes[ws].id));
                             let mut whole_open = true;
-                            let card_w = 325.0_f32;
-                            let gap = 12.0_f32;
-                            let viewport_w = ui.ctx().content_rect().width();
-                            let right_w = (viewport_w - top_w - 72.0).max(card_w);
-                            let cols = if leverage_ranges.is_empty() {
+                            let card_w = 320.0_f32;
+                            let gap = 10.0_f32;
+                            // Estimate how many rows of leverage plots fit within the exact vertical height
+                            // of the left Whole Model upper section (Effect Summary + Actual by Predicted).
+                            // Use that row budget so the bottom of Effect Leverage Plots aligns with the
+                            // bottom of Actual by Predicted Plot, and grow columns horizontally as needed.
+                            let left_h_key = ui.make_persistent_id(("whole_upper_height", report_id, nodes[ws].id));
+                            let left_upper_h = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<f32>(left_h_key))
+                                .unwrap_or(620.0)
+                                .max(300.0);
+                            let header_h = ui.spacing().interact_size.y + 8.0;
+                            let body_budget_h = (left_upper_h - header_h).max(260.0);
+                            let est_card_h = 278.0_f32;
+                            let max_rows = ((body_budget_h / est_card_h).floor() as usize).max(1);
+                            let n_lev = leverage_ranges.len();
+                            let cols = if n_lev == 0 {
                                 1
                             } else {
-                                (((right_w + gap) / (card_w + gap)).floor() as usize)
-                                    .clamp(1, leverage_ranges.len().clamp(1, 3))
+                                n_lev.div_ceil(max_rows).max(1)
                             };
-                            let grid_w = (cols as f32 * card_w + cols.saturating_sub(1) as f32 * gap + 18.0)
+                            let grid_w = (cols as f32 * card_w + cols.saturating_sub(1) as f32 * gap + 12.0)
                                 .max(card_w);
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = 12.0;
-                                ui.vertical(|ui| {
+                                let left_resp = ui.vertical(|ui| {
                                     ui.set_width(top_w);
                                     ui.set_max_width(top_w);
                                     let whole_default_open = nodes[ws].meta["default_open"].as_bool().unwrap_or(true);
@@ -387,6 +399,10 @@ fn render(ui: &mut Ui, report_id: egui::Id, nodes: &[ReportNode], columns: &[Col
                                             render(ui, report_id, nodes, columns, paths, textures, ws + 1, upper_end, response, busy, action, missing_plots);
                                         });
                                 });
+                                let measured_h = left_resp.response.rect.height();
+                                if measured_h > 120.0 && (measured_h - left_upper_h).abs() > 2.0 {
+                                    ui.ctx().data_mut(|d| d.insert_temp(left_h_key, measured_h));
+                                }
                                 if !leverage_ranges.is_empty() {
                                     ui.vertical(|ui| {
                                         ui.set_width(grid_w);
@@ -415,29 +431,18 @@ fn render(ui: &mut Ui, report_id: egui::Id, nodes: &[ReportNode], columns: &[Col
                                             ui.strong(group_title);
                                         })
                                         .body(|ui| {
-                                            let mut render_grid = |ui: &mut Ui, action: &mut Option<Action>, missing_plots: &mut Vec<usize>| {
-                                                for row_chunk in leverage_ranges.chunks(cols) {
-                                                    ui.horizontal_top(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = gap;
-                                                        for &(cs, ce) in row_chunk {
-                                                            ui.vertical(|ui| {
-                                                                ui.set_width(card_w);
-                                                                ui.set_max_width(card_w);
-                                                                render(ui, report_id, nodes, columns, paths, textures, cs, ce, response, busy, action, missing_plots);
-                                                            });
-                                                        }
-                                                    });
-                                                    ui.add_space(4.0);
-                                                }
-                                            };
-                                            if leverage_ranges.len() > cols * 2 {
-                                                egui::ScrollArea::vertical()
-                                                    .id_salt(("leverage_grid_scroll", report_id, node.id))
-                                                    .max_height(660.0)
-                                                    .auto_shrink([false, true])
-                                                    .show(ui, |ui| render_grid(ui, action, missing_plots));
-                                            } else {
-                                                render_grid(ui, action, missing_plots);
+                                            for row_chunk in leverage_ranges.chunks(cols) {
+                                                ui.horizontal_top(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = gap;
+                                                    for &(cs, ce) in row_chunk {
+                                                        ui.vertical(|ui| {
+                                                            ui.set_width(card_w);
+                                                            ui.set_max_width(card_w);
+                                                            render(ui, report_id, nodes, columns, paths, textures, cs, ce, response, busy, action, missing_plots);
+                                                        });
+                                                    }
+                                                });
+                                                ui.add_space(4.0);
                                             }
                                         });
                                     });

@@ -5864,7 +5864,10 @@ impl Workbench {
         }
         ctx.request_repaint_of(egui::ViewportId::ROOT);
         #[cfg(target_os = "linux")]
-        if !cfg!(test) && was_open && crate::frame_pacer::wayland_session() {
+        if !cfg!(test)
+            && was_open
+            && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        {
             activate_window_on_wayland(ctx, id, self.window_captions_for(view));
         }
     }
@@ -6538,7 +6541,7 @@ impl Workbench {
             );
             if focus_now {
                 #[cfg(target_os = "linux")]
-                if !cfg!(test) && crate::frame_pacer::wayland_session() {
+                if !cfg!(test) && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
                     activate_window_on_wayland(ctx, id, vec![title]);
                 }
             }
