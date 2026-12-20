@@ -194,27 +194,34 @@ dt = DataTable("Bioprocess Timing — Phase-Dependent DoDE (Kienzle et al., 2026
     table_scripts = scripts,
     metadata = meta)
 
-# Default active scope: exclude 4 Validation runs + 3 lactate outliers (#1, #17, #30) => n=71 (Table S4)
-# Mark lactate-accumulating outlier bioreactors (#1, #17, #30) with red (color=2) star/asterisk (marker=9)
-# so they stand out in diagnostic plots (Actual by Predicted, Residual, Studentized Residuals) when included.
-blk = column(dt, "Block").data
+# Match source table row states: all 78 rows active (0 excluded) by default, with
+# lactate-accumulating outlier bioreactors (#1, #17, #30) marked as red (color=2)
+# star/asterisk (marker=9). Use the embedded Data Filter scripts to exclude
+# Validation runs (n=74) or Validation + Outliers (n=71).
 bio = column(dt, "Bioreactor").data
 for i in 1:n_rows(dt)
-    is_outlier = string(bio[i]) in ("1", "17", "30")
-    if is_outlier
+    if string(bio[i]) in ("1", "17", "30")
         dt.row_states.color[i] = UInt8(2)
         dt.row_states.marker[i] = UInt8(9)
-    end
-    if string(blk[i]) == "Validation" || is_outlier
-        dt.row_states.excluded[i] = true
     end
 end
 
 save_table(dt, out_path)
 
-# Verification check: reload, verify Table S4 fit + Variable Importance + Maximize Desirability!
+# Verification check: reload, apply Table S4 filter on copy, verify fit + VI + Maximize Desirability!
 dt2 = load_table(out_path)
-println("Saved & verified: ", dt2.name, " (", n_rows(dt2), " x ", n_cols(dt2), ", excluded=", count(dt2.row_states.excluded), ")")
+println("Saved & verified: ", dt2.name, " (", n_rows(dt2), " x ", n_cols(dt2),
+        ", excluded=", count(dt2.row_states.excluded),
+        ", colored=", count(!iszero, dt2.row_states.color),
+        ", marked=", count(!iszero, dt2.row_states.marker), ")")
+
+blk2 = column(dt2, "Block").data
+bio2 = column(dt2, "Bioreactor").data
+for i in 1:n_rows(dt2)
+    if string(blk2[i]) == "Validation" || string(bio2[i]) in ("1", "17", "30")
+        dt2.row_states.excluded[i] = true
+    end
+end
 
 env = ScriptEnv()
 results = run_script(fg_without; env = env, table = dt2)

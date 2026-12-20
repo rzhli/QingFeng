@@ -23,9 +23,23 @@ using QFScript
         return true
     end
 
+    # Helper to apply the Table S4 exclusion scope (4 Validation + 3 outliers #1, #17, #30 => n=71)
+    function apply_s4_exclusions!(dt::DataTable)
+        blk = column(dt, "Block").data
+        bio = column(dt, "Bioreactor").data
+        for i in 1:n_rows(dt)
+            dt.row_states.excluded[i] = (string(blk[i]) == "Validation" || string(bio[i]) in ("1", "17", "30"))
+        end
+        return dt
+    end
+
     @testset "1. Stepwise Pruned Forward + AICc + Strong Heredity & Make Model (SLS)" begin
         dt = load_table(ex_path)
         @test n_rows(dt) == 78
+        @test count(dt.row_states.excluded) == 0  # all 78 runs active by default (matches source table)
+        @test dt.row_states.color[[1, 17, 30]] == UInt8[2, 2, 2]   # outliers marked red
+        @test dt.row_states.marker[[1, 17, 30]] == UInt8[9, 9, 9]  # outliers marked '*'
+        apply_s4_exclusions!(dt)
         @test count(dt.row_states.excluded) == 7  # 4 Validation + 3 outliers (#1, #17, #30)
 
         # Full 44-term RSM candidate space over the 8 continuous bioprocess factors
@@ -132,7 +146,7 @@ using QFScript
     end
 
     @testset "2. Phase-Locked Equality Constraints (Static vs Phase-Dependent Optimization)" begin
-        dt = load_table(ex_path)
+        dt = apply_s4_exclusions!(load_table(ex_path))
         QingFeng.SESSION[] = Session(deepcopy(dt), "Bioprocess Timing", String[])
         gen = QingFeng.desktop_dispatch(Dict("op" => "refresh"))["snapshot"]["table_generation"]
 
@@ -199,7 +213,7 @@ using QFScript
     end
 
     @testset "3. Independent Validation Set Comparison (Table S9 / Fig. 4 — 4 Validation Runs)" begin
-        dt = load_table(ex_path)
+        dt = apply_s4_exclusions!(load_table(ex_path))
         QingFeng.SESSION[] = Session(deepcopy(dt), "Bioprocess Timing", String[])
         gen = QingFeng.desktop_dispatch(Dict("op" => "refresh"))["snapshot"]["table_generation"]
 
