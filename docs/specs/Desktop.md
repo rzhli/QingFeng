@@ -214,15 +214,14 @@ numeric report instead of discarding the analysis.
 | Component | Current version / source |
 | --- | --- |
 | Rust | 1.99.1 tested; jlrs requires at least 1.97 |
-| Julia | 1.13.3 tested; must also be supported by the jlrs checkout |
+| Julia | 1.13.x / 1.14.x supported by jlrs 0.25.0 |
 | egui / eframe / egui_extras | 0.33.3, resolved by `desktop/Cargo.lock` |
-| jlrs | 0.25.0, local `julia依赖包/jlrs/crates/jlrs` |
-| JlrsCore | 0.8.0 / API 6, local `julia依赖包/JlrsCore.jl` |
+| jlrs | 0.25.0 (crates.io, `jl-sys 0.29.0`, `jlrs-sys 0.4.0`, `jlrs-macros 0.8.0`) |
+| JlrsCore | 0.8.0 / API 6, resolved by root `Project.toml` |
 | Launcher | Python 3, with optional `julia scripts/run.jl` wrapper |
 
-The local JlrsCore source is pinned in the root Julia project. A registry version
-with a different API caused a runtime startup mismatch with jlrs 0.25; the local
-0.8/API 6 pair resolves that mismatch. The Rust runtime uses
+`JlrsCore = "0.8.0"` (API v6) is pinned in the root Julia `Project.toml` to stay
+aligned with `jlrs 0.25.0` (`JLRS_API_VERSION = 6`). The Rust runtime uses
 `InstallJlrsCore::No`, so it does not replace the selected dependency at startup.
 Do not independently upgrade either side without verifying API compatibility.
 

@@ -11,7 +11,7 @@ description = "QingFeng desktop workbench with egui and an embedded Julia engine
 eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 egui_extras = "0.33"
 image = { version = "0.25", default-features = false, features = ["png"] }
-jlrs = { git = "https://github.com/Taaitaaiger/jlrs.git", rev = "f7febe2e36", features = ["local-rt"] }
+jlrs = { version = "0.25.0", features = ["local-rt"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
