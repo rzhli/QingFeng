@@ -303,99 +303,155 @@ fn render(ui: &mut Ui, report_id: egui::Id, nodes: &[ReportNode], columns: &[Col
                 }).body(|ui| {
                     if layout == "fit_response" {
                         let mut whole_range = None;
-                        let mut other_ranges = Vec::new();
+                        let mut leverage_ranges = Vec::new();
+                        let mut extra_ranges = Vec::new();
                         let mut child = i + 1;
                         while child < next {
                             let tail = subtree_end(nodes, child, next);
                             if whole_range.is_none() && nodes[child].meta["layout"] == "whole_model" {
                                 whole_range = Some((child, tail));
+                            } else if nodes[child].meta["layout"] == "fit_effect" {
+                                leverage_ranges.push((child, tail));
                             } else {
-                                other_ranges.push((child, tail));
+                                extra_ranges.push((child, tail));
                             }
                             child = tail;
                         }
                         if let Some((ws, we)) = whole_range {
-                            // Split Whole Model into compact upper sections (Effect Summary + Actual by Predicted)
-                            // that sit snugly beside the Leverage Plots on Row 1, and full-width lower tables
-                            // (Summary of Fit, ANOVA, Lack Of Fit, Parameter Estimates, Effect Tests, ...) on Row 2
-                            // so wide tables never push the Leverage Plots far to the right.
-                            let mut upper_end = ws + 1;
-                            while upper_end < we {
-                                let c_tail = subtree_end(nodes, upper_end, we);
-                                if nodes[upper_end].kind == "outline"
-                                    && matches!(nodes[upper_end].text.as_str(), "Effect Summary" | "Actual by Predicted Plot")
-                                {
-                                    upper_end = c_tail;
-                                } else {
-                                    break;
-                                }
-                            }
-                            let editing_inline = nodes[ws..upper_end].iter().any(|n| {
-                                n.kind == "table"
-                                    && n.meta["presentation"] == "effect_summary"
-                                    && ui
-                                        .ctx()
-                                        .data(|d| d.get_temp::<u8>(effect_summary_id(report_id, n.id).with("inline_mode")))
-                                        .unwrap_or(0)
-                                        == 2
-                            });
-                            let min_top_w = if editing_inline { 575.0 } else { 380.0 };
-                            let top_w = estimate_section_width(ui.ctx(), report_id, &nodes[ws..upper_end]).max(min_top_w);
                             let whole_id = ui.make_persistent_id(("outline", nodes[ws].id));
-                            let mut whole_open = true;
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
-                                ui.vertical(|ui| {
-                                    ui.set_width(top_w);
-                                    ui.set_max_width(top_w);
-                                    let whole_default_open = nodes[ws].meta["default_open"].as_bool().unwrap_or(true);
-                                    let state = egui::collapsing_header::CollapsingState::load_with_default_open(
-                                        ui.ctx(),
-                                        whole_id,
-                                        whole_default_open,
-                                    );
-                                    whole_open = state.is_open();
-                                    state
-                                        .show_header(ui, |ui| {
-                                            let band = egui::Rect::from_min_size(
-                                                ui.cursor().min,
-                                                egui::vec2((top_w - 20.0).max(1.0), ui.spacing().interact_size.y),
-                                            );
-                                            ui.painter().rect_filled(
-                                                band,
-                                                0.0,
-                                                if ui.visuals().dark_mode { ui.visuals().faint_bg_color } else { Color32::from_gray(235) },
-                                            );
-                                            ui.strong(label(&nodes[ws].text));
-                                        })
-                                        .body(|ui| {
-                                            render(ui, report_id, nodes, columns, paths, textures, ws + 1, upper_end, response, busy, action, missing_plots);
+                            let whole_default_open = nodes[ws].meta["default_open"].as_bool().unwrap_or(true);
+                            let avail_w = (ui.clip_rect().width() - 28.0).max(380.0);
+                            egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ui.ctx(),
+                                whole_id,
+                                whole_default_open,
+                            )
+                            .show_header(ui, |ui| {
+                                let band = egui::Rect::from_min_size(
+                                    ui.cursor().min,
+                                    egui::vec2((avail_w - 20.0).max(1.0), ui.spacing().interact_size.y),
+                                );
+                                ui.painter().rect_filled(
+                                    band,
+                                    0.0,
+                                    if ui.visuals().dark_mode { ui.visuals().faint_bg_color } else { Color32::from_gray(235) },
+                                );
+                                ui.strong(label(&nodes[ws].text));
+                            })
+                            .body(|ui| {
+                                // Place Effect Summary (left) and Actual by Predicted Plot (right) side-by-side
+                                // when both are present and the window is wide enough.
+                                let mut es_range = None;
+                                let mut ap_range = None;
+                                let mut rest_start = ws + 1;
+                                if rest_start < we
+                                    && nodes[rest_start].kind == "outline"
+                                    && nodes[rest_start].text == "Effect Summary"
+                                {
+                                    let t1 = subtree_end(nodes, rest_start, we);
+                                    es_range = Some((rest_start, t1));
+                                    rest_start = t1;
+                                }
+                                if rest_start < we
+                                    && nodes[rest_start].kind == "outline"
+                                    && nodes[rest_start].text == "Actual by Predicted Plot"
+                                {
+                                    let t2 = subtree_end(nodes, rest_start, we);
+                                    ap_range = Some((rest_start, t2));
+                                    rest_start = t2;
+                                }
+                                match (es_range, ap_range) {
+                                    (Some((es_s, es_e)), Some((ap_s, ap_e))) => {
+                                        let editing_inline = nodes[es_s..es_e].iter().any(|n| {
+                                            n.kind == "table"
+                                                && n.meta["presentation"] == "effect_summary"
+                                                && ui
+                                                    .ctx()
+                                                    .data(|d| d.get_temp::<u8>(effect_summary_id(report_id, n.id).with("inline_mode")))
+                                                    .unwrap_or(0)
+                                                    == 2
                                         });
-                                });
-                                for &(cs, ce) in &other_ranges {
-                                    ui.vertical(|ui| {
-                                        ui.set_width(325.0);
-                                        ui.set_max_width(325.0);
-                                        render(ui, report_id, nodes, columns, paths, textures, cs, ce, response, busy, action, missing_plots);
-                                    });
+                                        let es_w = estimate_section_width(ui.ctx(), report_id, &nodes[es_s..es_e])
+                                            .max(if editing_inline { 575.0 } else { 380.0 });
+                                        let ap_w = 375.0_f32;
+                                        let row_avail = (ui.clip_rect().width() - 40.0).max(380.0);
+                                        if row_avail >= es_w + ap_w + 16.0 {
+                                            ui.horizontal_top(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 16.0;
+                                                ui.vertical(|ui| {
+                                                    ui.set_width(es_w);
+                                                    ui.set_max_width(es_w);
+                                                    render(ui, report_id, nodes, columns, paths, textures, es_s, es_e, response, busy, action, missing_plots);
+                                                });
+                                                ui.vertical(|ui| {
+                                                    ui.set_width(ap_w);
+                                                    ui.set_max_width(ap_w);
+                                                    render(ui, report_id, nodes, columns, paths, textures, ap_s, ap_e, response, busy, action, missing_plots);
+                                                });
+                                            });
+                                        } else {
+                                            render(ui, report_id, nodes, columns, paths, textures, es_s, ap_e, response, busy, action, missing_plots);
+                                        }
+                                    }
+                                    (Some((s, e)), None) | (None, Some((s, e))) => {
+                                        render(ui, report_id, nodes, columns, paths, textures, s, e, response, busy, action, missing_plots);
+                                    }
+                                    (None, None) => {}
+                                }
+                                if rest_start < we {
+                                    render(ui, report_id, nodes, columns, paths, textures, rest_start, we, response, busy, action, missing_plots);
                                 }
                             });
-                            if whole_open && upper_end < we {
-                                ui.indent(("whole_lower", nodes[ws].id), |ui| {
-                                    render(ui, report_id, nodes, columns, paths, textures, upper_end, we, response, busy, action, missing_plots);
-                                });
-                            }
-                        } else {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
-                                for &(cs, ce) in &other_ranges {
-                                    ui.vertical(|ui| {
-                                        ui.set_width(325.0);
-                                        ui.set_max_width(325.0);
-                                        render(ui, report_id, nodes, columns, paths, textures, cs, ce, response, busy, action, missing_plots);
+                        }
+                        if !leverage_ranges.is_empty() {
+                            let lev_id = ui.make_persistent_id(("effect_leverage_group", node.id));
+                            let card_w = 325.0_f32;
+                            let gap = 12.0_f32;
+                            let avail_w = (ui.clip_rect().width() - 36.0).max(card_w);
+                            let cols = (((avail_w + gap) / (card_w + gap)).floor() as usize)
+                                .clamp(1, leverage_ranges.len().clamp(1, 4));
+                            let group_title = format!(
+                                "{} ({})",
+                                t("Effect Leverage Plots", "效应杠杆图"),
+                                leverage_ranges.len()
+                            );
+                            egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ui.ctx(),
+                                lev_id,
+                                true,
+                            )
+                            .show_header(ui, |ui| {
+                                let band_w = (cols as f32 * card_w + cols.saturating_sub(1) as f32 * gap)
+                                    .max(avail_w - 20.0);
+                                let band = egui::Rect::from_min_size(
+                                    ui.cursor().min,
+                                    egui::vec2(band_w.max(1.0), ui.spacing().interact_size.y),
+                                );
+                                ui.painter().rect_filled(
+                                    band,
+                                    0.0,
+                                    if ui.visuals().dark_mode { ui.visuals().faint_bg_color } else { Color32::from_gray(235) },
+                                );
+                                ui.strong(group_title);
+                            })
+                            .body(|ui| {
+                                for row_chunk in leverage_ranges.chunks(cols) {
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        for &(cs, ce) in row_chunk {
+                                            ui.vertical(|ui| {
+                                                ui.set_width(card_w);
+                                                ui.set_max_width(card_w);
+                                                render(ui, report_id, nodes, columns, paths, textures, cs, ce, response, busy, action, missing_plots);
+                                            });
+                                        }
                                     });
+                                    ui.add_space(6.0);
                                 }
                             });
+                        }
+                        for &(cs, ce) in &extra_ranges {
+                            render(ui, report_id, nodes, columns, paths, textures, cs, ce, response, busy, action, missing_plots);
                         }
                     } else {render(ui, report_id, nodes, columns, paths, textures, i + 1, next, response, busy, action, missing_plots);}
                 });

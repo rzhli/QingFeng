@@ -84,13 +84,19 @@ fn fit_report_horizontal_panels_fdr_delete_and_edit() {
     ],..Default::default()};
     for _ in 0..5 {probe.draw(&mut app,Tab::Report,vec![]);}
     let wm_rect=probe.modal_text("Whole Model");
-    let x_rect=probe.modal_text("x");
-    assert!(x_rect.left()>wm_rect.right());
-    assert!(x_rect.left()-wm_rect.left()<390.0,"Expected compact Whole Model column without blank gap, got dx={}",x_rect.left()-wm_rect.left());
+    let lev_group=probe.modal_text("Effect Leverage Plots (2)");
+    assert!(lev_group.top()>wm_rect.bottom(),"Expected sibling Effect Leverage Plots section below Whole Model");
+    let lev_x=probe.output.shapes.iter().find_map(|s|match &s.shape {
+        egui::Shape::Text(t) if t.galley.text()=="x" && t.pos.y>lev_group.top() => Some(t.galley.rect.translate(t.pos.to_vec2())), _=>None,
+    }).unwrap();
+    let lev_z=probe.output.shapes.iter().find_map(|s|match &s.shape {
+        egui::Shape::Text(t) if t.galley.text()=="z" && t.pos.y>lev_group.top() => Some(t.galley.rect.translate(t.pos.to_vec2())), _=>None,
+    }).unwrap();
+    assert!(lev_z.left()>lev_x.right(),"Expected leverage plot cards arranged side-by-side in grid");
     let fdr=probe.modal_text("FDR").center();probe.click(&mut app,Tab::Report,fdr);
     probe.modal_text("FDR LogWorth");probe.modal_text("2.699");
     let x=probe.output.shapes.iter().find_map(|s|match &s.shape {
-        egui::Shape::Text(t) if t.galley.text()=="x" && t.pos.x<400.0 => Some(t.galley.rect.translate(t.pos.to_vec2()).center()), _=>None,
+        egui::Shape::Text(t) if t.galley.text()=="x" && t.pos.y<lev_group.top() => Some(t.galley.rect.translate(t.pos.to_vec2()).center()), _=>None,
     }).unwrap();probe.click(&mut app,Tab::Report,x);
     let delete=probe.modal_text("Delete").center();probe.click(&mut app,Tab::Report,delete);
     let req=requests.try_recv().unwrap();assert_eq!(req["op"],"fit_model_delete");assert_eq!(req["effect_indices"],native!([1]));
