@@ -2022,17 +2022,29 @@ impl FitProfilersState {
                                 }
                             }
                             if show_d {
-                                let (dx_rect, _) = ui.allocate_exact_size(vec2(desir_w, footer_h), egui::Sense::hover());
+                                let rotate_dticks = rotate_xticks || desir_w < 118.0;
+                                let d_xtick_h = if rotate_dticks { 28.0_f32 } else { 20.0_f32 };
+                                let d_footer_h = footer_h.max(d_xtick_h + 44.0);
+                                let (dx_rect, _) = ui.allocate_exact_size(vec2(desir_w, d_footer_h), egui::Sense::hover());
                                 let dxp = ui.painter();
                                 draw_dashed_line(dxp, pos2(dx_rect.left(), dx_rect.top()), pos2(dx_rect.left(), dx_rect.bottom()), sep_stroke, 2.5, 2.5);
                                 draw_dashed_line(dxp, pos2(dx_rect.right(), dx_rect.top()), pos2(dx_rect.right(), dx_rect.bottom()), sep_stroke, 2.5, 2.5);
-                                for tv in [0.0_f64, 0.5, 1.0] {
+                                // Minor ticks at 0.125, 0.375, 0.625, 0.875
+                                for mtv in [0.125_f64, 0.375, 0.625, 0.875] {
+                                    let px = dx_rect.left() + 5.0 + (mtv as f32) * (dx_rect.width() - 10.0);
+                                    dxp.line_segment(
+                                        [pos2(px, dx_rect.top()), pos2(px, dx_rect.top() + 2.0)],
+                                        Stroke::new(0.7_f32, Color32::from_gray(135)),
+                                    );
+                                }
+                                // Major ticks at 0, 0.25, 0.5, 0.75, 1
+                                for tv in [0.0_f64, 0.25, 0.5, 0.75, 1.0] {
                                     let px = dx_rect.left() + 5.0 + (tv as f32) * (dx_rect.width() - 10.0);
                                     dxp.line_segment(
-                                        [pos2(px, dx_rect.top()), pos2(px, dx_rect.top() + 3.5)],
+                                        [pos2(px, dx_rect.top()), pos2(px, dx_rect.top() + 4.0)],
                                         Stroke::new(0.8_f32, Color32::from_gray(90)),
                                     );
-                                    if rotate_xticks {
+                                    if rotate_dticks {
                                         let g = dxp.layout_no_wrap(fmt_tick(tv), tick_font.clone(), Color32::from_gray(30));
                                         let center = pos2(px, dx_rect.top() + 5.0 + g.size().x * 0.5);
                                         let pos = center - g.size() * 0.5;
@@ -2058,7 +2070,7 @@ impl FitProfilersState {
                                     }
                                 }
                                 dxp.text(
-                                    pos2(dx_rect.center().x, dx_rect.top() + xtick_h + 24.0),
+                                    pos2(dx_rect.center().x, dx_rect.top() + d_xtick_h + 24.0),
                                     egui::Align2::CENTER_CENTER,
                                     t("Desirability", "意愿"),
                                     title_font.clone(),
