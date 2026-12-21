@@ -569,14 +569,55 @@ end
 profile_factors(fits::AbstractVector{<:FitModelResult}; dt::Union{Nothing,DataTable} = nothing) =
     _profile_union(fits; dt = dt)
 
+const _GL8_NODES = (-0.9602898564975363, -0.7966664774136267, -0.5255324099163290, -0.1834346424956498,
+                     0.1834346424956498,  0.5255324099163290,  0.7966664774136267,  0.9602898564975363)
+const _GL8_WEIGHTS = (0.05061426814518815, 0.11119051722668725, 0.15685332293894365, 0.1813418916891810,
+                      0.1813418916891810,  0.15685332293894365, 0.11119051722668725, 0.05061426814518815)
+const _HALTON_PRIMES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71,
+                        73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151)
+
+@inline function _halton_u(n::Int, base::Int)::Float64
+    f = 1.0
+    r = 0.0
+    k = n
+    while k > 0
+        f /= base
+        r += f * (k % base)
+        k ÷= base
+    end
+    return r
+end
+
+function _halton_base(j::Int)::Int
+    j <= length(_HALTON_PRIMES) && return _HALTON_PRIMES[j]
+    # Generate subsequent primes deterministically for very high-dimensional models
+    cand = _HALTON_PRIMES[end] + 2
+    count = length(_HALTON_PRIMES)
+    while true
+        is_p = true
+        lim = isqrt(cand)
+        d = 3
+        while d <= lim
+            if cand % d == 0
+                is_p = false
+                break
+            end
+            d += 2
+        end
+        if is_p
+            count += 1
+            count == j && return cand
+        end
+        cand += 2
+    end
+end
+
 """
     variable_importance(fits; dt = nothing, n_samples = 2048, seed = 20261216)
 
-Assess Variable Importance under Independent Uniform Inputs (Saltelli/Jansen Sobol
-Main Effect and Total Effect sensitivity indices) for one or more SLS fits.
-Returns `(factors, responses, overall_main, overall_total, main, total)` where
-`main[r, j]` and `total[r, j]` give the Main and Total effect indices for response
-`r` and factor `j`.
+Assess Variable Importance under Independent Uniform Inputs (Gauss-Legendre + Halton QMC
+Sobol Main Effect `Var(E[Y|X_j])/Var(Y)` and Total Effect `E[Var(Y|X_{-j})]/Var(Y)`)
+for one or more SLS fits. Returns `(factors, responses, overall_main, overall_total, main, total)`.
 """
 function variable_importance(fits::AbstractVector{<:FitModelResult};
                              dt::Union{Nothing,DataTable} = nothing,
@@ -585,7 +626,8 @@ function variable_importance(fits::AbstractVector{<:FitModelResult};
     factors = _profile_union(fits; dt = dt)
     d = length(factors)
     m = length(fits)
-    N = max(256, Int(n_samples))
+    M_tot = max(512, Int(n_samples))
+    M_q = clamp(M_tot ÷ 8, 128, 384)
     main_mat = zeros(Float64, m, d)
     total_mat = zeros(Float64, m, d)
     if d == 0 || m == 0
@@ -594,58 +636,120 @@ function variable_importance(fits::AbstractVector{<:FitModelResult};
                 overall_main = Float64[], overall_total = Float64[],
                 main = main_mat, total = total_mat)
     end
-    rng = Random.MersenneTwister(Int(seed))
-    A = Matrix{Any}(undef, N, d)
-    B = Matrix{Any}(undef, N, d)
-    for (j, f) in enumerate(factors)
+    bases = Int[_halton_base(j) for j in 1:d]
+    # Draw Halton QMC samples in column-major layout (M_tot × d)
+    pts_tot = Matrix{Any}(undef, M_tot, d)
+    for j in 1:d
+        f = factors[j]
+        b = bases[j]
         if f.continuous
-            span = f.high - f.low
-            for i in 1:N
-                A[i, j] = f.low + rand(rng) * span
-                B[i, j] = f.low + rand(rng) * span
+            lo = f.low
+            span = f.high - lo
+            for i in 1:M_tot
+                pts_tot[i, j] = lo + _halton_u(i, b) * span
             end
         else
             nl = length(f.levels)
-            for i in 1:N
-                A[i, j] = f.levels[rand(rng, 1:nl)]
-                B[i, j] = f.levels[rand(rng, 1:nl)]
+            for i in 1:M_tot
+                idx = clamp(floor(Int, _halton_u(i, b) * nl) + 1, 1, nl)
+                pts_tot[i, j] = f.levels[idx]
             end
         end
     end
     fnames = Symbol[f.name for f in factors]
     sdict = Dict{Symbol,Any}()
-    fA = Vector{Float64}(undef, N)
-    fB = Vector{Float64}(undef, N)
-    fAB = Vector{Float64}(undef, N)
+    f_tot = Vector{Float64}(undef, M_tot)
     for (r, fit) in enumerate(fits)
         used = Set(fit.design.used)
-        for i in 1:N
-            for j in 1:d; sdict[fnames[j]] = A[i, j]; end
-            fA[i] = predict_at(fit, sdict; dt = dt)[1]
-            for j in 1:d; sdict[fnames[j]] = B[i, j]; end
-            fB[i] = predict_at(fit, sdict; dt = dt)[1]
+        n_fin = 0
+        sum_y = 0.0
+        for i in 1:M_tot
+            for j in 1:d; sdict[fnames[j]] = pts_tot[i, j]; end
+            v = predict_at(fit, sdict; dt = dt)[1]
+            f_tot[i] = v
+            if isfinite(v)
+                sum_y += v
+                n_fin += 1
+            end
         end
-        V = Statistics.var(vcat(fA, fB))
+        n_fin >= 2 || continue
+        mu = sum_y / n_fin
+        V = 0.0
+        for i in 1:M_tot
+            v = f_tot[i]
+            isfinite(v) && (V += (v - mu)^2)
+        end
+        V /= n_fin
         (isfinite(V) && V > 1e-18) || continue
+
         for j in 1:d
             fnames[j] in used || continue
-            for i in 1:N
+            f = factors[j]
+            if f.continuous
+                mid = 0.5 * (f.low + f.high)
+                half = 0.5 * (f.high - f.low)
+                nodes = Any[mid + half * u for u in _GL8_NODES]
+                weights = Float64[w for w in _GL8_WEIGHTS]
+            else
+                nl = length(f.levels)
+                nodes = Any[lv for lv in f.levels]
+                weights = fill(1.0 / nl, nl)
+            end
+            nq = length(nodes)
+            cond_sums = zeros(Float64, nq)
+            cond_cnts = zeros(Int, nq)
+            ys_q = Vector{Float64}(undef, nq)
+            v_tot_sum = 0.0
+            v_tot_cnt = 0
+            for i in 1:M_q
                 for k in 1:d
-                    sdict[fnames[k]] = (k == j) ? B[i, k] : A[i, k]
+                    k == j || (sdict[fnames[k]] = pts_tot[i, k])
                 end
-                fAB[i] = predict_at(fit, sdict; dt = dt)[1]
+                all_ok = true
+                ym = 0.0
+                for q in 1:nq
+                    sdict[fnames[j]] = nodes[q]
+                    v = predict_at(fit, sdict; dt = dt)[1]
+                    ys_q[q] = v
+                    if isfinite(v)
+                        cond_sums[q] += v
+                        cond_cnts[q] += 1
+                        ym += weights[q] * v
+                    else
+                        all_ok = false
+                    end
+                end
+                if all_ok
+                    vv = 0.0
+                    for q in 1:nq
+                        dv = ys_q[q] - ym
+                        vv += weights[q] * dv * dv
+                    end
+                    v_tot_sum += vv
+                    v_tot_cnt += 1
+                end
             end
-            # Saltelli (2010) first-order & Jansen (1999) total-effect estimators
-            s1 = 0.0
-            st = 0.0
-            for i in 1:N
-                s1 += fB[i] * (fAB[i] - fA[i])
-                diff = fA[i] - fAB[i]
-                st += diff * diff
+            cm_bar = 0.0
+            w_ok = 0.0
+            for q in 1:nq
+                if cond_cnts[q] > 0
+                    cm_bar += weights[q] * (cond_sums[q] / cond_cnts[q])
+                    w_ok += weights[q]
+                end
             end
-            s_main = clamp((s1 / N) / V, 0.0, 1.0)
-            s_tot = clamp((0.5 * st / N) / V, 0.0, 1.0)
-            s_tot < s_main && (s_tot = s_main)
+            v_main = 0.0
+            if w_ok > 0.0
+                cm_bar /= w_ok
+                for q in 1:nq
+                    if cond_cnts[q] > 0
+                        dm = (cond_sums[q] / cond_cnts[q]) - cm_bar
+                        v_main += (weights[q] / w_ok) * dm * dm
+                    end
+                end
+            end
+            v_tot = v_tot_cnt > 0 ? (v_tot_sum / v_tot_cnt) : 0.0
+            s_tot = clamp(v_tot / V, 0.0, 1.0)
+            s_main = clamp(v_main / V, 0.0, s_tot)
             main_mat[r, j] = s_main
             total_mat[r, j] = s_tot
         end

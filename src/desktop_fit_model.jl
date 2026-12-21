@@ -2164,69 +2164,121 @@ function _fp_variable_importance_compiled(cset::_CompiledFormulaSet, factors, ys
     m = length(ys)
     main_mat = zeros(Float64, m, d)
     total_mat = zeros(Float64, m, d)
-    rng = QFData.Random.MersenneTwister(seed)
-    A = Matrix{Float64}(undef, N, d)
-    B = Matrix{Float64}(undef, N, d)
+    M_tot = max(4096, N)
+    M_q = 256
+    bases = Int[QFStats._halton_base(j) for j in 1:d]
+    A = Matrix{Float64}(undef, M_tot, d)
     @inbounds for j in 1:d
         f = factors[j]
+        b = bases[j]
         if f.continuous
             lo = f.low
             span = f.high - lo
-            for i in 1:N
-                A[i, j] = lo + rand(rng) * span
-                B[i, j] = lo + rand(rng) * span
+            for i in 1:M_tot
+                A[i, j] = lo + QFStats._halton_u(i, b) * span
             end
         else
             nl = length(f.levels)
-            for i in 1:N
-                A[i, j] = Float64(rand(rng, 1:nl))
-                B[i, j] = Float64(rand(rng, 1:nl))
+            for i in 1:M_tot
+                A[i, j] = Float64(clamp(floor(Int, QFStats._halton_u(i, b) * nl) + 1, 1, nl))
             end
         end
     end
     x = cset.x
     stack = cset.stack
     formulas = cset.formulas
-    fA = Matrix{Float64}(undef, N, m)
-    fB = Matrix{Float64}(undef, N, m)
-    @inbounds for i in 1:N
+    sums_tot = zeros(Float64, m)
+    sq_tot = zeros(Float64, m)
+    cnt_tot = zeros(Int, m)
+    @inbounds for i in 1:M_tot
         for j in 1:d; x[j] = A[i, j]; end
-        for r in 1:m; fA[i, r] = _eval_compiled(formulas[r], x, stack); end
-        for j in 1:d; x[j] = B[i, j]; end
-        for r in 1:m; fB[i, r] = _eval_compiled(formulas[r], x, stack); end
-    end
-    vars = Float64[QFStats.Statistics.var(@view(fA[:, r])) for r in 1:m]
-    fAB = Matrix{Float64}(undef, N, m)
-    @inbounds for j in 1:d
-        for i in 1:N
-            for k in 1:d
-                x[k] = (k == j) ? B[i, k] : A[i, k]
-            end
-            for r in 1:m
-                fAB[i, r] = _eval_compiled(formulas[r], x, stack)
+        for r in 1:m
+            v = _eval_compiled(formulas[r], x, stack)
+            if isfinite(v)
+                sums_tot[r] += v
+                sq_tot[r] += v * v
+                cnt_tot[r] += 1
             end
         end
+    end
+    vars = Vector{Float64}(undef, m)
+    @inbounds for r in 1:m
+        if cnt_tot[r] >= 2
+            mu = sums_tot[r] / cnt_tot[r]
+            vars[r] = max(sq_tot[r] / cnt_tot[r] - mu * mu, 0.0)
+        else
+            vars[r] = 0.0
+        end
+    end
+
+    # Exact 8-point Gauss-Legendre (or exact level enumeration) + Halton QMC Sobol indices:
+    # Main Effect = Var_{X_j}(E_{X_{-j}}[Y | X_j]) / Var(Y)
+    # Total Effect = E_{X_{-j}}[Var_{X_j}(Y | X_{-j})] / Var(Y)
+    @inbounds for j in 1:d
+        f = factors[j]
+        if f.continuous
+            mid = 0.5 * (f.low + f.high)
+            half = 0.5 * (f.high - f.low)
+            nodes = Float64[mid + half * u for u in QFStats._GL8_NODES]
+            weights = Float64[w for w in QFStats._GL8_WEIGHTS]
+        else
+            nl = length(f.levels)
+            nodes = Float64[Float64(lv) for lv in 1:nl]
+            weights = fill(1.0 / nl, nl)
+        end
+        nq = length(nodes)
+        cond_sums = zeros(Float64, nq, m)
+        v_tot_acc = zeros(Float64, m)
+        ys_q = Matrix{Float64}(undef, nq, m)
+        for i in 1:M_q
+            for k in 1:d
+                k == j || (x[k] = A[i, k])
+            end
+            for q in 1:nq
+                x[j] = nodes[q]
+                for r in 1:m
+                    v = _eval_compiled(formulas[r], x, stack)
+                    ys_q[q, r] = v
+                    cond_sums[q, r] += v
+                end
+            end
+            for r in 1:m
+                ym = 0.0
+                for q in 1:nq
+                    ym += weights[q] * ys_q[q, r]
+                end
+                vv = 0.0
+                for q in 1:nq
+                    dv = ys_q[q, r] - ym
+                    vv += weights[q] * dv * dv
+                end
+                v_tot_acc[r] += vv
+            end
+        end
+        invMq = 1.0 / M_q
         for r in 1:m
             V = vars[r]
             (isfinite(V) && V > 1e-18) || continue
-            s1_diff = 0.0; st = 0.0
-            for i in 1:N
-                db = fB[i, r] - fAB[i, r]
-                s1_diff += db * db
-                da = fA[i, r] - fAB[i, r]
-                st += da * da
+            cm_bar = 0.0
+            for q in 1:nq
+                cm_bar += weights[q] * (cond_sums[q, r] * invMq)
             end
-            sm = clamp((V - 0.5 * s1_diff / N) / V, 0.0, 1.0)
-            st_v = clamp((0.5 * st / N) / V, 0.0, 1.0)
-            st_v < sm && (st_v = sm)
+            v_main = 0.0
+            for q in 1:nq
+                dm = cond_sums[q, r] * invMq - cm_bar
+                v_main += weights[q] * dm * dm
+            end
+            v_tot = v_tot_acc[r] * invMq
+            st_v = clamp(v_tot / V, 0.0, 1.0)
+            sm = clamp(v_main / V, 0.0, st_v)
             main_mat[r, j] = sm
             total_mat[r, j] = st_v
         end
     end
     overall_main = Float64[sum(@view(main_mat[:, j])) / m for j in 1:d]
     overall_total = Float64[sum(@view(total_mat[:, j])) / m for j in 1:d]
-    # Marginal Model Plots: E_{X_{-j}}[y_r(x_j, X_{-j})] & SD across uniform draws from A
-    M_draw = min(N, 96)
+    # Marginal Model Plots: E_{X_{-j}}[y_r(x_j, X_{-j})] & SD across Halton draws from A
+    M_draw = min(M_q, 96)
     marg_xs = Vector{Vector{Float64}}(undef, d)
     marg_means = [Vector{Vector{Float64}}(undef, d) for _ in 1:m]
     marg_sds = [Vector{Vector{Float64}}(undef, d) for _ in 1:m]
