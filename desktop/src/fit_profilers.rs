@@ -300,6 +300,73 @@ impl Default for FitProfilersState {
     }
 }
 
+fn paint_disclosure_triangle(p: &egui::Painter, center: Pos2, open: bool, color: Color32) {
+    let pts = if open {
+        vec![
+            center + vec2(-3.5, -2.0),
+            center + vec2(3.5, -2.0),
+            center + vec2(0.0, 2.5),
+        ]
+    } else {
+        vec![
+            center + vec2(-2.0, -3.5),
+            center + vec2(2.5, 0.0),
+            center + vec2(-2.0, 3.5),
+        ]
+    };
+    p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+fn show_outline_menu_header(
+    ui: &mut Ui,
+    state: &mut egui::collapsing_header::CollapsingState,
+    title: &str,
+    add_menu: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    let hdr_font = bold_font(ui, 12.5);
+    let open = state.is_open();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let (disc_rect, disc_resp) = ui.allocate_exact_size(vec2(12.0, 16.0), egui::Sense::click());
+        let disc_col = if disc_resp.hovered() {
+            Color32::from_gray(20)
+        } else {
+            Color32::from_gray(75)
+        };
+        paint_disclosure_triangle(ui.painter(), disc_rect.center(), open, disc_col);
+        if disc_resp.clicked() {
+            state.toggle(ui);
+        }
+
+        let (tri_rect, tri_resp) = ui.allocate_exact_size(vec2(12.0, 16.0), egui::Sense::click());
+        let c = tri_rect.center();
+        let tri_col = if tri_resp.hovered() {
+            Color32::from_rgb(220, 48, 56)
+        } else {
+            Color32::from_rgb(190, 36, 46)
+        };
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![c + vec2(-3.8, -2.0), c + vec2(3.8, -2.0), c + vec2(0.0, 2.8)],
+            tri_col,
+            Stroke::NONE,
+        ));
+        egui::Popup::menu(&tri_resp).show(add_menu);
+
+        let lbl_resp = ui.add(
+            egui::Label::new(
+                egui::RichText::new(title)
+                    .font(hdr_font)
+                    .color(Color32::from_gray(20)),
+            )
+            .sense(egui::Sense::click()),
+        );
+        if lbl_resp.clicked() {
+            state.toggle(ui);
+        }
+    })
+    .response
+}
+
 fn bold_font(ui: &Ui, size: f32) -> egui::FontId {
     let family = egui::FontFamily::Name("bold".into());
     if ui.fonts(|f| f.families().contains(&family)) {
@@ -1345,141 +1412,119 @@ impl FitProfilersState {
             pp_id,
             true,
         );
-        let pp_hdr = ui
-            .horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let (tri_rect, tri_resp) =
-                    ui.allocate_exact_size(vec2(14.0, 16.0), egui::Sense::click());
-                let c = tri_rect.center();
-                let tri_col = if tri_resp.hovered() {
-                    Color32::from_rgb(220, 48, 56)
-                } else {
-                    Color32::from_rgb(190, 36, 46)
-                };
-                ui.painter().add(egui::Shape::convex_polygon(
-                    vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)],
-                    tri_col,
-                    Stroke::NONE,
-                ));
-                egui::Popup::menu(&tri_resp).show(|ui| {
-                    ui.menu_button(t("Optimization and Desirability", "优化和意愿"), |ui| {
-                        ui.checkbox(
-                            &mut self.show_desirability,
-                            t("Desirability Functions", "意愿函数"),
-                        );
-                        if ui
-                            .add_enabled(!busy, egui::Button::new(t("Maximize Desirability", "最大化意愿")))
-                            .clicked()
-                        {
-                            optimize_now = true;
-                            ui.close();
-                        }
-                        if ui
-                            .add_enabled(!busy, egui::Button::new(t("Maximize and Remember", "最大化并记住")))
-                            .clicked()
-                        {
-                            let n = self.remembered.len() + 1;
-                            self.remember_current(format!("Opt {n}"));
-                            optimize_now = true;
-                            ui.close();
-                        }
-                        if ui.button(t("Remember Settings", "记住设置")).clicked() {
-                            let n = self.remembered.len() + 1;
-                            self.remember_current(format!("Setting {n}"));
-                            ui.close();
-                        }
-                        ui.separator();
-                        ui.checkbox(
-                            &mut self.show_optimization,
-                            t("Optimization Control Panel", "优化控制面板"),
-                        );
-                    });
-                    ui.checkbox(&mut self.show_ci, t("Confidence Intervals", "置信区间"));
-                    ui.separator();
-                    ui.menu_button(t("Assess Variable Importance", "评估变量重要性"), |ui| {
-                        if ui
-                            .checkbox(
-                                &mut self.show_importance,
-                                t("Independent Uniform Inputs", "独立均匀输入"),
-                            )
-                            .changed()
-                            && self.show_importance
-                            && self.importance.factors.is_empty()
-                        {
-                            changed = true;
-                        }
-                    });
-                    ui.checkbox(&mut self.show_contour, t("Contour Profiler", "等高线刻画器"));
-                    ui.separator();
-                    if ui
-                        .add_enabled(!busy, egui::Button::new(t("Reset Factors", "重置因子")))
-                        .clicked()
-                    {
-                        for f in &mut self.factors {
-                            if f.continuous {
-                                f.current = (f.low + f.high) * 0.5;
-                            } else if let Some(first) = f.levels.first() {
-                                f.current_level = first.clone();
-                            }
-                        }
-                        changed = true;
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(!busy, egui::Button::new(t("Reset Axes", "重置坐标轴")))
-                        .clicked()
-                    {
-                        for f in &mut self.factors {
-                            f.view_low = f.low;
-                            f.view_high = f.high;
-                        }
-                        for r in &mut self.responses {
-                            r.y_view = None;
-                        }
-                        changed = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    ui.menu_button(t("Appearance", "外观"), |ui| {
-                        ui.checkbox(
-                            &mut self.colorize_profiler,
-                            t("Colorize Profiler", "按重要性着色刻画器"),
-                        );
-                        ui.separator();
-                        if ui.button(t("Compact Size", "紧凑尺寸")).clicked() {
-                            self.profiler_cell_w = Some(68.0);
-                            self.profiler_cell_h = Some(48.0);
-                            ui.close();
-                        }
-                        if ui.button(t("Default Size", "默认尺寸")).clicked() {
-                            self.profiler_cell_w = None;
-                            self.profiler_cell_h = None;
-                            ui.close();
-                        }
-                        if ui.button(t("Large Size", "大尺寸")).clicked() {
-                            self.profiler_cell_w = Some(124.0);
-                            self.profiler_cell_h = Some(86.0);
-                            ui.close();
-                        }
-                    });
-                });
-                let lbl_resp = ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(t("Prediction Profiler", "预测刻画器")).strong(),
-                    )
-                    .sense(egui::Sense::click()),
-                );
-                if lbl_resp.clicked() {
-                    pp_state.toggle(ui);
-                }
-                if !self.feasible {
-                    ui.colored_label(
-                        Color32::DARK_RED,
-                        t("(constraint violated)", "（违反约束）"),
+        let pp_hdr = show_outline_menu_header(
+            ui,
+            &mut pp_state,
+            t("Prediction Profiler", "预测刻画器"),
+            |ui| {
+                ui.menu_button(t("Optimization and Desirability", "优化和意愿"), |ui| {
+                    ui.checkbox(
+                        &mut self.show_desirability,
+                        t("Desirability Functions", "意愿函数"),
                     );
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(t("Maximize Desirability", "最大化意愿")))
+                        .clicked()
+                    {
+                        optimize_now = true;
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(t("Maximize and Remember", "最大化并记住")))
+                        .clicked()
+                    {
+                        let n = self.remembered.len() + 1;
+                        self.remember_current(format!("Opt {n}"));
+                        optimize_now = true;
+                        ui.close();
+                    }
+                    if ui.button(t("Remember Settings", "记住设置")).clicked() {
+                        let n = self.remembered.len() + 1;
+                        self.remember_current(format!("Setting {n}"));
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.checkbox(
+                        &mut self.show_optimization,
+                        t("Optimization Control Panel", "优化控制面板"),
+                    );
+                });
+                ui.checkbox(&mut self.show_ci, t("Confidence Intervals", "置信区间"));
+                ui.separator();
+                ui.menu_button(t("Assess Variable Importance", "评估变量重要性"), |ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.show_importance,
+                            t("Independent Uniform Inputs", "独立均匀输入"),
+                        )
+                        .changed()
+                        && self.show_importance
+                        && self.importance.factors.is_empty()
+                    {
+                        changed = true;
+                    }
+                });
+                ui.checkbox(&mut self.show_contour, t("Contour Profiler", "等高线刻画器"));
+                ui.separator();
+                if ui
+                    .add_enabled(!busy, egui::Button::new(t("Reset Factors", "重置因子")))
+                    .clicked()
+                {
+                    for f in &mut self.factors {
+                        if f.continuous {
+                            f.current = (f.low + f.high) * 0.5;
+                        } else if let Some(first) = f.levels.first() {
+                            f.current_level = first.clone();
+                        }
+                    }
+                    changed = true;
+                    ui.close();
                 }
-            })
-            .response;
+                if ui
+                    .add_enabled(!busy, egui::Button::new(t("Reset Axes", "重置坐标轴")))
+                    .clicked()
+                {
+                    for f in &mut self.factors {
+                        f.view_low = f.low;
+                        f.view_high = f.high;
+                    }
+                    for r in &mut self.responses {
+                        r.y_view = None;
+                    }
+                    changed = true;
+                    ui.close();
+                }
+                ui.separator();
+                ui.menu_button(t("Appearance", "外观"), |ui| {
+                    ui.checkbox(
+                        &mut self.colorize_profiler,
+                        t("Colorize Profiler", "按重要性着色刻画器"),
+                    );
+                    ui.separator();
+                    if ui.button(t("Compact Size", "紧凑尺寸")).clicked() {
+                        self.profiler_cell_w = Some(68.0);
+                        self.profiler_cell_h = Some(48.0);
+                        ui.close();
+                    }
+                    if ui.button(t("Default Size", "默认尺寸")).clicked() {
+                        self.profiler_cell_w = None;
+                        self.profiler_cell_h = None;
+                        ui.close();
+                    }
+                    if ui.button(t("Large Size", "大尺寸")).clicked() {
+                        self.profiler_cell_w = Some(124.0);
+                        self.profiler_cell_h = Some(86.0);
+                        ui.close();
+                    }
+                });
+            },
+        );
+        if !self.feasible {
+            ui.colored_label(
+                Color32::DARK_RED,
+                t("(constraint violated)", "（违反约束）"),
+            );
+        }
         pp_state.show_body_indented(&pp_hdr, ui, |ui| {
 
                 let vis_f: Vec<usize> = self
@@ -2219,69 +2264,46 @@ impl FitProfilersState {
                         true,
                     );
                     let mut reorder_mode: Option<bool> = None; // Some(true)=main, Some(false)=total
-                    let vi_hdr = ui
-                        .horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let (tri_rect, tri_resp) =
-                                ui.allocate_exact_size(vec2(14.0, 16.0), egui::Sense::click());
-                            let c = tri_rect.center();
-                            let tri_col = if tri_resp.hovered() {
-                                Color32::from_rgb(220, 48, 56)
-                            } else {
-                                Color32::from_rgb(190, 36, 46)
-                            };
-                            ui.painter().add(egui::Shape::convex_polygon(
-                                vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)],
-                                tri_col,
-                                Stroke::NONE,
-                            ));
-                            egui::Popup::menu(&tri_resp).show(|ui| {
-                                if ui
-                                    .button(t(
-                                        "Reorder factors by main effect importance",
-                                        "按主效应重要性重排因子",
-                                    ))
-                                    .clicked()
-                                {
-                                    reorder_mode = Some(true);
-                                    ui.close();
-                                }
-                                if ui
-                                    .button(t(
-                                        "Reorder factors by total importance",
-                                        "按总效应重要性重排因子",
-                                    ))
-                                    .clicked()
-                                {
-                                    reorder_mode = Some(false);
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui
-                                    .checkbox(
-                                        &mut self.colorize_profiler,
-                                        t("Colorize Profiler", "按重要性着色刻画器"),
-                                    )
-                                    .clicked()
-                                {
-                                    ui.close();
-                                }
-                            });
-                            let lbl_resp = ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(t(
-                                        "Variable Importance: Independent Uniform Inputs",
-                                        "变量重要性：独立均匀输入",
-                                    ))
-                                    .strong(),
-                                )
-                                .sense(egui::Sense::click()),
-                            );
-                            if lbl_resp.clicked() {
-                                vi_state.toggle(ui);
+                    let vi_hdr = show_outline_menu_header(
+                        ui,
+                        &mut vi_state,
+                        t(
+                            "Variable Importance: Independent Uniform Inputs",
+                            "变量重要性：独立均匀输入",
+                        ),
+                        |ui| {
+                            if ui
+                                .button(t(
+                                    "Reorder factors by main effect importance",
+                                    "按主效应重要性重排因子",
+                                ))
+                                .clicked()
+                            {
+                                reorder_mode = Some(true);
+                                ui.close();
                             }
-                        })
-                        .response;
+                            if ui
+                                .button(t(
+                                    "Reorder factors by total importance",
+                                    "按总效应重要性重排因子",
+                                ))
+                                .clicked()
+                            {
+                                reorder_mode = Some(false);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .checkbox(
+                                    &mut self.colorize_profiler,
+                                    t("Colorize Profiler", "按重要性着色刻画器"),
+                                )
+                                .clicked()
+                            {
+                                ui.close();
+                            }
+                        },
+                    );
                     vi_state.show_body_indented(&vi_hdr, ui, |ui| {
                         let render_vi_table = |ui: &mut Ui, grid_id: (&str, usize), factors: &[String], main: &[f64], total: &[f64]| {
                             let label_bg = if ui.visuals().dark_mode { Color32::from_gray(48) } else { Color32::from_gray(236) };
@@ -2413,52 +2435,30 @@ impl FitProfilersState {
                                 mm_id,
                                 false,
                             );
-                            let mm_hdr = ui
-                                .horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    let (tri_rect, tri_resp) =
-                                        ui.allocate_exact_size(vec2(14.0, 16.0), egui::Sense::click());
-                                    let c = tri_rect.center();
-                                    let tri_col = if tri_resp.hovered() {
-                                        Color32::from_rgb(220, 48, 56)
-                                    } else {
-                                        Color32::from_rgb(190, 36, 46)
-                                    };
-                                    ui.painter().add(egui::Shape::convex_polygon(
-                                        vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)],
-                                        tri_col,
-                                        Stroke::NONE,
-                                    ));
-                                    egui::Popup::menu(&tri_resp).show(|ui| {
-                                        ui.checkbox(
-                                            &mut self.marginal_show_estimate,
-                                            t("Estimate", "估计值"),
-                                        );
-                                        ui.checkbox(
-                                            &mut self.marginal_show_band,
-                                            t("Confidence Interval", "置信区间"),
-                                        );
-                                        ui.checkbox(
-                                            &mut self.marginal_show_data,
-                                            t("Data", "数据点"),
-                                        );
-                                        ui.separator();
-                                        ui.checkbox(
-                                            &mut self.marginal_sync_y,
-                                            t("Sync Y Scales with Profiler", "与刻画器同步纵坐标范围"),
-                                        );
-                                    });
-                                    let lbl_resp = ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(t("Marginal Model Plots", "边际模型图")).strong(),
-                                        )
-                                        .sense(egui::Sense::click()),
+                            let mm_hdr = show_outline_menu_header(
+                                ui,
+                                &mut mm_state,
+                                t("Marginal Model Plots", "边际模型图"),
+                                |ui| {
+                                    ui.checkbox(
+                                        &mut self.marginal_show_estimate,
+                                        t("Estimate", "估计值"),
                                     );
-                                    if lbl_resp.clicked() {
-                                        mm_state.toggle(ui);
-                                    }
-                                })
-                                .response;
+                                    ui.checkbox(
+                                        &mut self.marginal_show_band,
+                                        t("Confidence Interval", "置信区间"),
+                                    );
+                                    ui.checkbox(
+                                        &mut self.marginal_show_data,
+                                        t("Data", "数据点"),
+                                    );
+                                    ui.separator();
+                                    ui.checkbox(
+                                        &mut self.marginal_sync_y,
+                                        t("Sync Y Scales with Profiler", "与刻画器同步纵坐标范围"),
+                                    );
+                                },
+                            );
                             mm_state.show_body_indented(&mm_hdr, ui, |ui| {
                                     let mut f_ord: Vec<usize> = (0..self.importance.factors.len()).collect();
                                     f_ord.sort_by(|&a, &b| {
