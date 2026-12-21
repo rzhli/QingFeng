@@ -1417,7 +1417,7 @@ impl FitProfilersState {
 
                 // Tightly size left label & Y-axis strips to actual content so there is no dead gap
                 // and wide negative ticks (e.g. "-2000") never clip.
-                let name_strip_w = 32.0_f32;
+                let name_strip_w = 38.0_f32;
                 let mut max_val_w = ui
                     .painter()
                     .layout_no_wrap(format!("{:.6}", self.overall_desirability), val_font.clone(), Color32::BLACK)
@@ -1500,7 +1500,7 @@ impl FitProfilersState {
                                     );
                                     name_job.halign = egui::Align::Center;
                                     let g_name = lp.layout_job(name_job);
-                                    let name_pos = name_strip.center() - g_name.size() * 0.5;
+                                    let name_pos = name_strip.center() - g_name.rect.center().to_vec2();
                                     lp.add(
                                         egui::epaint::TextShape::new(name_pos, g_name, Color32::from_gray(25))
                                             .with_angle_and_anchor(-std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER),
@@ -1764,7 +1764,7 @@ impl FitProfilersState {
                                     );
                                     d_job.halign = egui::Align::Center;
                                     let g_t = lp.layout_job(d_job);
-                                    let name_pos = name_strip.center() - g_t.size() * 0.5;
+                                    let name_pos = name_strip.center() - g_t.rect.center().to_vec2();
                                     lp.add(
                                         egui::epaint::TextShape::new(name_pos, g_t, Color32::from_gray(25))
                                             .with_angle_and_anchor(-std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER),
@@ -2404,7 +2404,7 @@ impl FitProfilersState {
                                                             (rl_rect.right() - g.size().y * 0.5 - 1.0).max(rl_rect.center().x),
                                                             rl_rect.center().y,
                                                         );
-                                                        let pos = center - g.size() * 0.5;
+                                                        let pos = center - g.rect.center().to_vec2();
                                                         lp.add(
                                                             egui::epaint::TextShape::new(pos, g, Color32::from_gray(25))
                                                                 .with_angle_and_anchor(-std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER),
