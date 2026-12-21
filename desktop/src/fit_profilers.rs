@@ -1396,20 +1396,65 @@ impl FitProfilersState {
                 let default_cell_h = if vis_r.len() >= 5 { 54.0_f32 } else { 78.0_f32 };
                 let cell_w = self.profiler_cell_w.unwrap_or(default_cell_w).clamp(44.0, 240.0);
                 let cell_h = self.profiler_cell_h.unwrap_or(default_cell_h).clamp(36.0, 160.0);
-                let lbl_w = 132.0_f32;
-                let yaxis_w = 42.0_f32;
                 let desir_w = (cell_w * 0.72).clamp(42.0, 96.0);
                 let desir_row_h = (cell_h * 0.90).clamp(38.0, 86.0);
                 let rotate_xticks = cell_w < 96.0;
                 let xtick_h = if rotate_xticks { 28.0_f32 } else { 20.0_f32 };
                 let footer_h = xtick_h + 44.0;
                 let tick_font = egui::FontId::proportional(9.5);
-                let title_font = bold_font(ui, 10.5);
+                let title_font = bold_font(ui, if cell_h < 62.0 { 9.5 } else { 10.5 });
                 let val_font = egui::FontId::proportional(10.5);
                 let ci_font = egui::FontId::proportional(9.5);
                 let sep_stroke = Stroke::new(0.7_f32, Color32::from_gray(170));
                 let show_d = self.show_desirability && !vis_r.is_empty();
                 let mut resize_corner_rect: Option<Rect> = None;
+
+                // Tightly size left label & Y-axis strips to actual content so there is no dead gap
+                // and wide negative ticks (e.g. "-2000") never clip.
+                let name_strip_w = 32.0_f32;
+                let mut max_val_w = ui
+                    .painter()
+                    .layout_no_wrap(format!("{:.6}", self.overall_desirability), val_font.clone(), Color32::BLACK)
+                    .size()
+                    .x;
+                let mut max_ytick_w = 18.0_f32;
+                for (row_idx, &ri) in vis_r.iter().enumerate() {
+                    let resp = &self.responses[ri];
+                    let vw = ui
+                        .painter()
+                        .layout_no_wrap(format!("{:.4}", resp.current_y), val_font.clone(), Color32::BLACK)
+                        .size()
+                        .x;
+                    max_val_w = max_val_w.max(vw);
+                    if (resp.ci_high - resp.ci_low).abs() > 1e-9 {
+                        for s in [format!("[{:.3},", resp.ci_low), format!("{:.3}]", resp.ci_high)] {
+                            let cw = ui
+                                .painter()
+                                .layout_no_wrap(s, ci_font.clone(), Color32::BLACK)
+                                .size()
+                                .x;
+                            max_val_w = max_val_w.max(cw);
+                        }
+                    } else {
+                        let cw = ui
+                            .painter()
+                            .layout_no_wrap(format!("d={:.3}", resp.desirability), ci_font.clone(), Color32::BLACK)
+                            .size()
+                            .x;
+                        max_val_w = max_val_w.max(cw);
+                    }
+                    let (ylo_m, yhi_m) = resp.y_view.unwrap_or(auto_ys[row_idx]);
+                    for &tv in &nice_ticks(ylo_m, yhi_m, if cell_h < 62.0 { 3 } else { 5 }) {
+                        let tw = ui
+                            .painter()
+                            .layout_no_wrap(fmt_tick(tv), tick_font.clone(), Color32::BLACK)
+                            .size()
+                            .x;
+                        max_ytick_w = max_ytick_w.max(tw);
+                    }
+                }
+                let lbl_w = name_strip_w + max_val_w.clamp(42.0, 76.0) + 6.0;
+                let yaxis_w = (max_ytick_w + 9.0).clamp(30.0, 54.0);
 
                 // Explicit zero-gap compact matrix matching the reference Profiler,
                 // with a draggable bottom-right corner handle to scale width & height.
@@ -1435,10 +1480,10 @@ impl FitProfilersState {
                                     let lp = ui.painter().with_clip_rect(ui.clip_rect().intersect(lbl_rect));
                                     let name_strip = Rect::from_min_max(
                                         lbl_rect.min,
-                                        pos2(lbl_rect.left() + 36.0, lbl_rect.bottom()),
+                                        pos2(lbl_rect.left() + name_strip_w, lbl_rect.bottom()),
                                     );
                                     let val_strip = Rect::from_min_max(
-                                        pos2(lbl_rect.left() + 38.0, lbl_rect.top()),
+                                        pos2(lbl_rect.left() + name_strip_w + 2.0, lbl_rect.top()),
                                         pos2(lbl_rect.right() - 2.0, lbl_rect.bottom()),
                                     );
                                     let mut name_job = egui::text::LayoutJob::simple(
@@ -1676,17 +1721,20 @@ impl FitProfilersState {
                                     let lp = ui.painter().with_clip_rect(ui.clip_rect().intersect(d_lbl_rect));
                                     let name_strip = Rect::from_min_max(
                                         d_lbl_rect.min,
-                                        pos2(d_lbl_rect.left() + 36.0, d_lbl_rect.bottom()),
+                                        pos2(d_lbl_rect.left() + name_strip_w, d_lbl_rect.bottom()),
                                     );
                                     let val_strip = Rect::from_min_max(
-                                        pos2(d_lbl_rect.left() + 38.0, d_lbl_rect.top()),
+                                        pos2(d_lbl_rect.left() + name_strip_w + 2.0, d_lbl_rect.top()),
                                         pos2(d_lbl_rect.right() - 2.0, d_lbl_rect.bottom()),
                                     );
-                                    let g_t = lp.layout_no_wrap(
+                                    let mut d_job = egui::text::LayoutJob::simple(
                                         t("Desirability", "意愿").to_owned(),
                                         title_font.clone(),
                                         Color32::from_gray(25),
+                                        (desir_row_h - 4.0).max(28.0),
                                     );
+                                    d_job.halign = egui::Align::Center;
+                                    let g_t = lp.layout_job(d_job);
                                     let name_pos = name_strip.center() - g_t.size() * 0.5;
                                     lp.add(
                                         egui::epaint::TextShape::new(name_pos, g_t, Color32::from_gray(25))
@@ -1698,7 +1746,7 @@ impl FitProfilersState {
                                         Color32::from_gray(25),
                                     );
                                     lp.galley(
-                                        pos2(val_strip.right() - g_v.size().x - 4.0, val_strip.center().y - g_v.size().y * 0.5),
+                                        pos2(val_strip.left() + 2.0, val_strip.center().y - g_v.size().y * 0.5),
                                         g_v,
                                         Color32::from_gray(25),
                                     );
