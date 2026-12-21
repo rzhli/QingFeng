@@ -2113,55 +2113,76 @@ impl FitProfilersState {
                 if self.show_importance && !self.importance.factors.is_empty() {
                     ui.add_space(6.0);
                     let vi_id = ui.make_persistent_id("sls_var_importance");
-                    let vi_state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                    let mut vi_state = egui::collapsing_header::CollapsingState::load_with_default_open(
                         ui.ctx(),
                         vi_id,
                         true,
                     );
                     let mut reorder_mode: Option<bool> = None; // Some(true)=main, Some(false)=total
-                    vi_state
-                        .show_header(ui, |ui| {
-                            ui.menu_button(
-                                egui::RichText::new("▾").color(Color32::from_rgb(196, 38, 52)),
-                                |ui| {
-                                    if ui
-                                        .button(t(
-                                            "Reorder factors by main effect importance",
-                                            "按主效应重要性重排因子",
-                                        ))
-                                        .clicked()
-                                    {
-                                        reorder_mode = Some(true);
-                                        ui.close();
-                                    }
-                                    if ui
-                                        .button(t(
-                                            "Reorder factors by total importance",
-                                            "按总效应重要性重排因子",
-                                        ))
-                                        .clicked()
-                                    {
-                                        reorder_mode = Some(false);
-                                        ui.close();
-                                    }
-                                    ui.separator();
-                                    if ui
-                                        .checkbox(
-                                            &mut self.colorize_profiler,
-                                            t("Colorize Profiler", "按重要性着色刻画器"),
-                                        )
-                                        .clicked()
-                                    {
-                                        ui.close();
-                                    }
-                                },
-                            );
-                            ui.strong(t(
-                                "Variable Importance: Independent Uniform Inputs",
-                                "变量重要性：独立均匀输入",
+                    let vi_hdr = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (tri_rect, tri_resp) =
+                                ui.allocate_exact_size(vec2(14.0, 16.0), egui::Sense::click());
+                            let c = tri_rect.center();
+                            let tri_col = if tri_resp.hovered() {
+                                Color32::from_rgb(220, 48, 56)
+                            } else {
+                                Color32::from_rgb(190, 36, 46)
+                            };
+                            ui.painter().add(egui::Shape::convex_polygon(
+                                vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)],
+                                tri_col,
+                                Stroke::NONE,
                             ));
+                            egui::Popup::menu(&tri_resp).show(|ui| {
+                                if ui
+                                    .button(t(
+                                        "Reorder factors by main effect importance",
+                                        "按主效应重要性重排因子",
+                                    ))
+                                    .clicked()
+                                {
+                                    reorder_mode = Some(true);
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(t(
+                                        "Reorder factors by total importance",
+                                        "按总效应重要性重排因子",
+                                    ))
+                                    .clicked()
+                                {
+                                    reorder_mode = Some(false);
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui
+                                    .checkbox(
+                                        &mut self.colorize_profiler,
+                                        t("Colorize Profiler", "按重要性着色刻画器"),
+                                    )
+                                    .clicked()
+                                {
+                                    ui.close();
+                                }
+                            });
+                            let lbl_resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(t(
+                                        "Variable Importance: Independent Uniform Inputs",
+                                        "变量重要性：独立均匀输入",
+                                    ))
+                                    .strong(),
+                                )
+                                .sense(egui::Sense::click()),
+                            );
+                            if lbl_resp.clicked() {
+                                vi_state.toggle(ui);
+                            }
                         })
-                        .body(|ui| {
+                        .response;
+                    vi_state.show_body_indented(&vi_hdr, ui, |ui| {
                         let render_vi_table = |ui: &mut Ui, grid_id: (&str, usize), factors: &[String], main: &[f64], total: &[f64]| {
                             let label_bg = if ui.visuals().dark_mode { Color32::from_gray(48) } else { Color32::from_gray(236) };
                             let mut ord: Vec<usize> = (0..factors.len()).collect();
@@ -2287,29 +2308,49 @@ impl FitProfilersState {
 
                         if !self.importance.marginal_means.is_empty() && !self.importance.marginal_xs.is_empty() {
                             let mm_id = ui.make_persistent_id("sls_vi_marginal_plots");
-                            let mm_state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                            let mut mm_state = egui::collapsing_header::CollapsingState::load_with_default_open(
                                 ui.ctx(),
                                 mm_id,
                                 false,
                             );
-                            mm_state
-                                .show_header(ui, |ui| {
-                                    ui.menu_button(
-                                        egui::RichText::new("▾").color(Color32::from_rgb(196, 38, 52)),
-                                        |ui| {
-                                            ui.checkbox(
-                                                &mut self.marginal_sync_y,
-                                                t("Sync Y Scales with Profiler", "与刻画器同步纵坐标范围"),
-                                            );
-                                            ui.checkbox(
-                                                &mut self.marginal_show_band,
-                                                t("Show ±1 SD Band", "显示 ±1 标准差阴影带"),
-                                            );
-                                        },
+                            let mm_hdr = ui
+                                .horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let (tri_rect, tri_resp) =
+                                        ui.allocate_exact_size(vec2(14.0, 16.0), egui::Sense::click());
+                                    let c = tri_rect.center();
+                                    let tri_col = if tri_resp.hovered() {
+                                        Color32::from_rgb(220, 48, 56)
+                                    } else {
+                                        Color32::from_rgb(190, 36, 46)
+                                    };
+                                    ui.painter().add(egui::Shape::convex_polygon(
+                                        vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)],
+                                        tri_col,
+                                        Stroke::NONE,
+                                    ));
+                                    egui::Popup::menu(&tri_resp).show(|ui| {
+                                        ui.checkbox(
+                                            &mut self.marginal_sync_y,
+                                            t("Sync Y Scales with Profiler", "与刻画器同步纵坐标范围"),
+                                        );
+                                        ui.checkbox(
+                                            &mut self.marginal_show_band,
+                                            t("Show ±1 SD Band", "显示 ±1 标准差阴影带"),
+                                        );
+                                    });
+                                    let lbl_resp = ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(t("Marginal Model Plots", "边际模型图")).strong(),
+                                        )
+                                        .sense(egui::Sense::click()),
                                     );
-                                    ui.strong(t("Marginal Model Plots", "边际模型图"));
+                                    if lbl_resp.clicked() {
+                                        mm_state.toggle(ui);
+                                    }
                                 })
-                                .body(|ui| {
+                                .response;
+                            mm_state.show_body_indented(&mm_hdr, ui, |ui| {
                                     let mut f_ord: Vec<usize> = (0..self.importance.factors.len()).collect();
                                     f_ord.sort_by(|&a, &b| {
                                         let ta = self.importance.overall_total.get(a).copied().unwrap_or(0.0);
