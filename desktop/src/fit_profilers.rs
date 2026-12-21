@@ -2468,8 +2468,8 @@ impl FitProfilersState {
                                     });
                                     let m_cell_w = cell_w.clamp(68.0, 92.0);
                                     let m_cell_h = cell_h.clamp(58.0, 76.0);
-                                    let m_lbl_w = 36.0_f32;
-                                    let m_lbl_font = egui::FontId::proportional(8.5);
+                                    let m_lbl_w = 38.0_f32;
+                                    let m_lbl_font = bold_font(ui, 9.0);
                                     let m_xtick_h = 26.0_f32;
 
                                     // Precompute per-response Y bounds (synced with Profiler response limits/range by default)
