@@ -2516,9 +2516,16 @@ impl FitProfilersState {
                         egui::Frame::new()
                             .fill(Color32::WHITE)
                             .stroke(Stroke::new(0.8_f32, Color32::from_gray(195)))
-                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .inner_margin(egui::Margin::symmetric(12, 10))
                             .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 5.0;
+                                ui.set_min_width(380.0);
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                // Ensure TextEdit / DragValue borders remain clearly visible on the white card
+                                let vis = ui.visuals_mut();
+                                vis.extreme_bg_color = Color32::WHITE;
+                                vis.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_gray(165));
+                                vis.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(70, 125, 200));
+                                vis.widgets.active.bg_stroke = Stroke::new(1.2_f32, Color32::from_rgb(45, 105, 195));
                                 match self.opt_tab {
                                     OptTab::Responses => {
                                         egui::Grid::new("opt_resp_grid").spacing([10.0, 5.0]).show(ui, |ui| {
@@ -2771,24 +2778,33 @@ impl FitProfilersState {
                                         });
                                     }
                                     OptTab::Options => {
-                                        egui::Grid::new("opt_opts_grid").spacing([16.0, 6.0]).show(ui, |ui| {
-                                            ui.label(t("Number of Trips", "往返次数"));
-                                            let r1 = ui.add(egui::TextEdit::singleline(&mut self.trips).desired_width(96.0));
-                                            crate::text_menu::attach(&r1, &mut self.trips, true);
-                                            ui.end_row();
-                                            ui.label(t("Maximum Iterations", "最多迭代次数"));
-                                            let r2 = ui.add(egui::TextEdit::singleline(&mut self.max_iter).desired_width(96.0));
-                                            crate::text_menu::attach(&r2, &mut self.max_iter, true);
-                                            ui.end_row();
-                                            ui.label(t("Convergence Tolerance", "收敛容差"));
-                                            let r3 = ui.add(egui::TextEdit::singleline(&mut self.tol).desired_width(96.0));
-                                            crate::text_menu::attach(&r3, &mut self.tol, true);
-                                            ui.end_row();
-                                            ui.label(t("Maximum Cycles", "最多循环数"));
-                                            let r4 = ui.add(egui::TextEdit::singleline(&mut self.max_cycles).desired_width(96.0));
-                                            crate::text_menu::attach(&r4, &mut self.max_cycles, true);
-                                            ui.end_row();
-                                        });
+                                        egui::Grid::new("opt_opts_grid")
+                                            .num_columns(2)
+                                            .min_col_width(175.0)
+                                            .spacing([18.0, 8.0])
+                                            .show(ui, |ui| {
+                                                let draw_box = |ui: &mut Ui, buf: &mut String| {
+                                                    let r = ui.add(
+                                                        egui::TextEdit::singleline(buf)
+                                                            .desired_width(116.0)
+                                                            .horizontal_align(egui::Align::Max)
+                                                            .margin(egui::Margin::symmetric(6, 3)),
+                                                    );
+                                                    crate::text_menu::attach(&r, buf, true);
+                                                };
+                                                ui.label(t("Number of Trips", "往返次数"));
+                                                draw_box(ui, &mut self.trips);
+                                                ui.end_row();
+                                                ui.label(t("Maximum Iterations", "最多迭代次数"));
+                                                draw_box(ui, &mut self.max_iter);
+                                                ui.end_row();
+                                                ui.label(t("Convergence Tolerance", "收敛容差"));
+                                                draw_box(ui, &mut self.tol);
+                                                ui.end_row();
+                                                ui.label(t("Maximum Cycles", "最多循环数"));
+                                                draw_box(ui, &mut self.max_cycles);
+                                                ui.end_row();
+                                            });
                                         ui.add_space(6.0);
                                         ui.checkbox(
                                             &mut self.save_iter_log,
