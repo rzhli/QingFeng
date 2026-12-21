@@ -244,7 +244,9 @@ pub struct FitProfilersState {
     edit_desirabilities_open: bool,
     colorize_profiler: bool,
     marginal_sync_y: bool,
+    marginal_show_estimate: bool,
     marginal_show_band: bool,
+    marginal_show_data: bool,
     profiler_cell_w: Option<f32>,
     profiler_cell_h: Option<f32>,
 }
@@ -287,7 +289,9 @@ impl Default for FitProfilersState {
             edit_desirabilities_open: false,
             colorize_profiler: false,
             marginal_sync_y: true,
+            marginal_show_estimate: true,
             marginal_show_band: true,
+            marginal_show_data: false,
             profiler_cell_w: None,
             profiler_cell_h: None,
         }
@@ -2331,12 +2335,21 @@ impl FitProfilersState {
                                     ));
                                     egui::Popup::menu(&tri_resp).show(|ui| {
                                         ui.checkbox(
-                                            &mut self.marginal_sync_y,
-                                            t("Sync Y Scales with Profiler", "与刻画器同步纵坐标范围"),
+                                            &mut self.marginal_show_estimate,
+                                            t("Estimate", "估计值"),
                                         );
                                         ui.checkbox(
                                             &mut self.marginal_show_band,
-                                            t("Show ±1 SD Band", "显示 ±1 标准差阴影带"),
+                                            t("Confidence Interval", "置信区间"),
+                                        );
+                                        ui.checkbox(
+                                            &mut self.marginal_show_data,
+                                            t("Data", "数据点"),
+                                        );
+                                        ui.separator();
+                                        ui.checkbox(
+                                            &mut self.marginal_sync_y,
+                                            t("Sync Y Scales with Profiler", "与刻画器同步纵坐标范围"),
                                         );
                                     });
                                     let lbl_resp = ui.add(
@@ -2502,8 +2515,19 @@ impl FitProfilersState {
                                                                         }
                                                                     }
                                                                 }
-                                                                let pts: Vec<Pos2> = (0..n).map(|k| to_pt(xs[k], ms[k])).collect();
-                                                                p.add(egui::Shape::line(pts, Stroke::new(1.1_f32, Color32::from_gray(25))));
+                                                                if self.marginal_show_data {
+                                                                    for k in 0..n {
+                                                                        p.circle_filled(
+                                                                            to_pt(xs[k], ms[k]),
+                                                                            1.8,
+                                                                            Color32::from_gray(60),
+                                                                        );
+                                                                    }
+                                                                }
+                                                                if self.marginal_show_estimate {
+                                                                    let pts: Vec<Pos2> = (0..n).map(|k| to_pt(xs[k], ms[k])).collect();
+                                                                    p.add(egui::Shape::line(pts, Stroke::new(1.1_f32, Color32::from_gray(25))));
+                                                                }
                                                             }
                                                         }
                                                         p.rect_stroke(crect, 0.0, Stroke::new(0.7_f32, Color32::from_gray(155)), egui::StrokeKind::Inside);
