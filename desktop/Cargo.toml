@@ -18,7 +18,19 @@ serde_json = "1"
 [profile.dev]
 debug = 0
 
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
+opt-level = 2
+lto = false
+codegen-units = 16
+incremental = true
+
+[profile.dist]
+inherits = "release"
+opt-level = 3
 lto = "thin"
 codegen-units = 1
+incremental = false
 
