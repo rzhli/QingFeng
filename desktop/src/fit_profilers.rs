@@ -203,6 +203,9 @@ pub struct VariableImportance {
     pub overall_total: Vec<f64>,
     pub main: Vec<Vec<f64>>,
     pub total: Vec<Vec<f64>>,
+    pub marginal_xs: Vec<Vec<f64>>,
+    pub marginal_means: Vec<Vec<Vec<f64>>>,
+    pub marginal_sds: Vec<Vec<Vec<f64>>>,
 }
 
 pub struct FitProfilersState {
@@ -235,7 +238,10 @@ pub struct FitProfilersState {
     pub trips: String,
     pub max_iter: String,
     pub tol: String,
+    pub max_cycles: String,
+    pub save_iter_log: bool,
     opt_tab: OptTab,
+    edit_desirabilities_open: bool,
     profiler_cell_w: Option<f32>,
     profiler_cell_h: Option<f32>,
 }
@@ -271,8 +277,11 @@ impl Default for FitProfilersState {
             remembered: Vec::new(),
             trips: "20".into(),
             max_iter: "250".into(),
-            tol: "0.00001".into(),
+            tol: "0.000001".into(),
+            max_cycles: "50".into(),
+            save_iter_log: false,
             opt_tab: OptTab::Responses,
+            edit_desirabilities_open: false,
             profiler_cell_w: None,
             profiler_cell_h: None,
         }
@@ -288,41 +297,91 @@ fn bold_font(ui: &Ui, size: f32) -> egui::FontId {
     }
 }
 
-/// Evaluate one response's 3-point desirability function `d(v)` matching `QFStats.desirability`.
+fn hermite_cubic(t: f64, y0: f64, y1: f64, m0: f64, m1: f64, h: f64) -> f64 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    (2.0 * t3 - 3.0 * t2 + 1.0) * y0
+        + (t3 - 2.0 * t2 + t) * h * m0
+        + (-2.0 * t3 + 3.0 * t2) * y1
+        + (t3 - t2) * h * m1
+}
+
+/// Evaluate one response's smooth 3-point desirability function `d(v)` matching `QFStats.desirability(..., smooth = true)`.
 fn eval_desirability(resp: &ProfilerResponse, v: f64) -> f64 {
     if !v.is_finite() || resp.goal == "none" {
         return 1.0;
     }
-    let lo = resp.lower;
-    let hi = resp.upper;
-    if !(lo.is_finite() && hi.is_finite() && hi > lo) {
+    let x1 = resp.lower;
+    let x3 = resp.upper;
+    if !(x1.is_finite() && x3.is_finite() && x3 > x1) {
         return 1.0;
     }
-    let mid = if resp.middle.is_finite() && resp.middle >= lo && resp.middle <= hi {
+    let x2 = if resp.middle.is_finite() && resp.middle >= x1 && resp.middle <= x3 {
         resp.middle
     } else {
-        0.5 * (lo + hi)
+        0.5 * (x1 + x3)
     };
-    let low_d = resp.low_d.clamp(0.0, 1.0);
-    let mid_d = resp.mid_d.clamp(0.0, 1.0);
-    let high_d = resp.high_d.clamp(0.0, 1.0);
-    let ds = match resp.goal.as_str() {
-        "maximize" => (low_d, mid_d, high_d),
-        "minimize" => (high_d, mid_d, low_d),
-        _ => (low_d, high_d, low_d), // match_target
-    };
-    if v <= lo {
-        return ds.0;
+    let mut d1 = resp.low_d.clamp(0.0, 1.0);
+    let d2 = resp.mid_d.clamp(0.0, 1.0);
+    let mut d3 = resp.high_d.clamp(0.0, 1.0);
+    if resp.goal == "minimize" && d1 < d3 {
+        std::mem::swap(&mut d1, &mut d3);
+    } else if resp.goal == "maximize" && d1 > d3 {
+        std::mem::swap(&mut d1, &mut d3);
     }
-    if v >= hi {
-        return ds.2;
-    }
-    if v <= mid {
-        if mid > lo { ds.0 + (ds.1 - ds.0) * (v - lo) / (mid - lo) } else { ds.1 }
-    } else if hi > mid {
-        ds.1 + (ds.2 - ds.1) * (v - mid) / (hi - mid)
+    if resp.goal == "match_target" {
+        let peak = d2.max(1e-12);
+        if v <= x2 {
+            let span = (x2 - x1).max(1e-12);
+            let t = (x2 - v) / span;
+            let base = (d1.max(1e-12) / peak).clamp(1e-12, 1.0);
+            (peak * base.powf(t * t)).clamp(0.0, 1.0)
+        } else {
+            let span = (x3 - x2).max(1e-12);
+            let t = (v - x2) / span;
+            let base = (d3.max(1e-12) / peak).clamp(1e-12, 1.0);
+            (peak * base.powf(t * t)).clamp(0.0, 1.0)
+        }
     } else {
-        ds.2
+        let h1 = (x2 - x1).max(1e-12);
+        let h2 = (x3 - x2).max(1e-12);
+        let s1 = (d2 - d1) / h1;
+        let s2 = (d3 - d2) / h2;
+        let m2 = if s1 * s2 > 0.0 {
+            2.0 * s1 * s2 / (s1 + s2)
+        } else {
+            0.0
+        };
+        if v <= x1 {
+            if resp.goal == "maximize" {
+                let rate = s1.max(0.0) / d1.max(1e-6);
+                (d1 * (rate * (v - x1)).clamp(-40.0, 0.0).exp()).clamp(0.0, 1.0)
+            } else {
+                let rate = (-s1).max(0.0) / (1.0 - d1).max(1e-6);
+                (1.0 - (1.0 - d1) * (rate * (v - x1)).clamp(-40.0, 0.0).exp()).clamp(0.0, 1.0)
+            }
+        } else if v >= x3 {
+            if resp.goal == "maximize" {
+                let rate = s2.max(0.0) / (1.0 - d3).max(1e-6);
+                (1.0 - (1.0 - d3) * (-rate * (v - x3)).clamp(-40.0, 0.0).exp()).clamp(0.0, 1.0)
+            } else {
+                let rate = (-s2).max(0.0) / d3.max(1e-6);
+                (d3 * (-rate * (v - x3)).clamp(-40.0, 0.0).exp()).clamp(0.0, 1.0)
+            }
+        } else if v <= x2 {
+            hermite_cubic((v - x1) / h1, d1, d2, s1, m2, h1).clamp(0.0, 1.0)
+        } else {
+            hermite_cubic((v - x2) / h2, d2, d3, m2, s2, h2).clamp(0.0, 1.0)
+        }
+    }
+}
+
+fn goal_display_label(goal: &str) -> &'static str {
+    match goal {
+        "maximize" => t("Maximize", "最大化"),
+        "minimize" => t("Minimize", "最小化"),
+        "match_target" => t("Match Target", "匹配目标值"),
+        _ => t("None", "无"),
     }
 }
 
@@ -996,8 +1055,8 @@ impl FitProfilersState {
                     current,
                     current_level,
                     levels,
-                    locked: prev.is_some_and(|p| p.locked),
-                    show: prev.map_or(true, |p| p.show),
+                    locked: prev.map_or(f["locked"].as_bool().unwrap_or(false), |p| p.locked),
+                    show: prev.map_or(f["show"].as_bool().unwrap_or(true), |p| p.show),
                 }
             })
             .collect();
@@ -1108,6 +1167,14 @@ impl FitProfilersState {
         };
         let vi = &data["variable_importance"];
         if let Some(fs) = vi["factors"].as_array() {
+            let marg = &vi["marginal"];
+            let to_2d = |v: &Value| -> Vec<Vec<Vec<f64>>> {
+                v.as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|row| row.as_array().into_iter().flatten().map(to_f64s).collect())
+                    .collect()
+            };
             self.importance = VariableImportance {
                 factors: fs.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
                 responses: vi["responses"]
@@ -1120,6 +1187,9 @@ impl FitProfilersState {
                 overall_total: to_f64s(&vi["overall_total"]),
                 main: vi["main"].as_array().into_iter().flatten().map(to_f64s).collect(),
                 total: vi["total"].as_array().into_iter().flatten().map(to_f64s).collect(),
+                marginal_xs: marg["xs"].as_array().into_iter().flatten().map(to_f64s).collect(),
+                marginal_means: to_2d(&marg["means"]),
+                marginal_sds: to_2d(&marg["sds"]),
             };
         }
         self.loaded = true;
@@ -2082,6 +2152,171 @@ impl FitProfilersState {
                                         });
                                 }
                             });
+
+                        if !self.importance.marginal_means.is_empty() && !self.importance.marginal_xs.is_empty() {
+                            egui::CollapsingHeader::new(t("Marginal Model Plots", "边际模型图"))
+                                .id_salt("sls_vi_marginal_plots")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    let mut f_ord: Vec<usize> = (0..self.importance.factors.len()).collect();
+                                    f_ord.sort_by(|&a, &b| {
+                                        let ta = self.importance.overall_total.get(a).copied().unwrap_or(0.0);
+                                        let tb = self.importance.overall_total.get(b).copied().unwrap_or(0.0);
+                                        tb.total_cmp(&ta)
+                                    });
+                                    let m_cell_w = cell_w.clamp(68.0, 110.0);
+                                    let m_cell_h = cell_h.clamp(50.0, 82.0);
+                                    let m_lbl_w = 48.0_f32;
+                                    let m_yaxis_w = 38.0_f32;
+                                    let m_xtick_h = 26.0_f32;
+                                    egui::ScrollArea::horizontal().id_salt("sls_marginal_hscroll").show(ui, |ui| {
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                            for (ri, rname) in self.importance.responses.iter().enumerate() {
+                                                let Some(r_means) = self.importance.marginal_means.get(ri) else { continue; };
+                                                let r_sds = self.importance.marginal_sds.get(ri);
+                                                let mut ylo = f64::INFINITY;
+                                                let mut yhi = f64::NEG_INFINITY;
+                                                for &fi in &f_ord {
+                                                    if let Some(ms) = r_means.get(fi) {
+                                                        let sds = r_sds.and_then(|v| v.get(fi));
+                                                        for (k, &mv) in ms.iter().enumerate() {
+                                                            let sd = sds.and_then(|s| s.get(k)).copied().unwrap_or(0.0);
+                                                            if mv.is_finite() {
+                                                                ylo = ylo.min(mv - sd);
+                                                                yhi = yhi.max(mv + sd);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if !(ylo.is_finite() && yhi.is_finite()) {
+                                                    ylo = 0.0;
+                                                    yhi = 1.0;
+                                                }
+                                                let span = (yhi - ylo).abs().max(1e-6);
+                                                ylo -= 0.08 * span;
+                                                yhi += 0.08 * span;
+
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                                    let (rl_rect, _) = ui.allocate_exact_size(vec2(m_lbl_w, m_cell_h), egui::Sense::hover());
+                                                    {
+                                                        let lp = ui.painter().with_clip_rect(ui.clip_rect().intersect(rl_rect));
+                                                        let mut job = egui::text::LayoutJob::simple(
+                                                            rname.clone(),
+                                                            egui::FontId::proportional(9.5),
+                                                            Color32::from_gray(25),
+                                                            (m_cell_h - 4.0).max(28.0),
+                                                        );
+                                                        job.halign = egui::Align::Center;
+                                                        let g = lp.layout_job(job);
+                                                        let pos = rl_rect.center() - g.size() * 0.5;
+                                                        lp.add(
+                                                            egui::epaint::TextShape::new(pos, g, Color32::from_gray(25))
+                                                                .with_angle_and_anchor(-std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER),
+                                                        );
+                                                    }
+                                                    let (my_rect, _) = ui.allocate_exact_size(vec2(m_yaxis_w, m_cell_h), egui::Sense::hover());
+                                                    let myp = ui.painter();
+                                                    for &tv in &nice_ticks(ylo, yhi, 3) {
+                                                        let frac = ((tv - ylo) / (yhi - ylo).max(1e-9)) as f32;
+                                                        if !(-0.01..=1.01).contains(&frac) { continue; }
+                                                        let py = my_rect.bottom() - 4.0 - frac * (my_rect.height() - 8.0);
+                                                        myp.line_segment(
+                                                            [pos2(my_rect.right() - 3.5, py), pos2(my_rect.right(), py)],
+                                                            Stroke::new(0.8_f32, Color32::from_gray(90)),
+                                                        );
+                                                        myp.text(
+                                                            pos2(my_rect.right() - 4.5, py),
+                                                            egui::Align2::RIGHT_CENTER,
+                                                            fmt_tick(tv),
+                                                            tick_font.clone(),
+                                                            Color32::from_gray(30),
+                                                        );
+                                                    }
+                                                    for &fi in &f_ord {
+                                                        let (crect, _) = ui.allocate_exact_size(vec2(m_cell_w, m_cell_h), egui::Sense::hover());
+                                                        let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(crect));
+                                                        p.rect_filled(crect, 0.0, Color32::WHITE);
+                                                        if let (Some(xs), Some(ms)) = (self.importance.marginal_xs.get(fi), r_means.get(fi)) {
+                                                            let n = xs.len().min(ms.len());
+                                                            if n >= 2 {
+                                                                let x0 = xs[0];
+                                                                let x1 = xs[n - 1].max(x0 + 1e-9);
+                                                                let to_pt = |xv: f64, yv: f64| -> Pos2 {
+                                                                    let tx = ((xv - x0) / (x1 - x0)) as f32;
+                                                                    let ty = ((yv - ylo) / (yhi - ylo).max(1e-9)) as f32;
+                                                                    pos2(
+                                                                        crect.left() + 3.0 + tx * (crect.width() - 6.0),
+                                                                        crect.bottom() - 4.0 - ty * (crect.height() - 8.0),
+                                                                    )
+                                                                };
+                                                                if let Some(sds) = r_sds.and_then(|v| v.get(fi)) {
+                                                                    if sds.len() >= n {
+                                                                        let band_col = Color32::from_rgba_unmultiplied(165, 165, 165, 115);
+                                                                        for k in 0..(n - 1) {
+                                                                            let quad = vec![
+                                                                                to_pt(xs[k], ms[k] - sds[k]),
+                                                                                to_pt(xs[k + 1], ms[k + 1] - sds[k + 1]),
+                                                                                to_pt(xs[k + 1], ms[k + 1] + sds[k + 1]),
+                                                                                to_pt(xs[k], ms[k] + sds[k]),
+                                                                            ];
+                                                                            p.add(egui::Shape::convex_polygon(quad, band_col, Stroke::NONE));
+                                                                        }
+                                                                    }
+                                                                }
+                                                                let pts: Vec<Pos2> = (0..n).map(|k| to_pt(xs[k], ms[k])).collect();
+                                                                p.add(egui::Shape::line(pts, Stroke::new(1.1_f32, Color32::from_gray(25))));
+                                                            }
+                                                        }
+                                                        p.rect_stroke(crect, 0.0, Stroke::new(0.7_f32, Color32::from_gray(155)), egui::StrokeKind::Inside);
+                                                    }
+                                                });
+                                            }
+                                            // Bottom X ticks & factor names ordered by importance
+                                            ui.horizontal_top(|ui| {
+                                                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                                ui.add_space(m_lbl_w + m_yaxis_w);
+                                                for &fi in &f_ord {
+                                                    let (fx_rect, _) = ui.allocate_exact_size(vec2(m_cell_w, m_xtick_h + 18.0), egui::Sense::hover());
+                                                    let xp = ui.painter();
+                                                    if let Some(xs) = self.importance.marginal_xs.get(fi) {
+                                                        if xs.len() >= 2 {
+                                                            let x0 = xs[0];
+                                                            let x1 = xs[xs.len() - 1].max(x0 + 1e-9);
+                                                            for &tv in &nice_ticks(x0, x1, 3) {
+                                                                let frac = ((tv - x0) / (x1 - x0)) as f32;
+                                                                if !(-0.01..=1.01).contains(&frac) { continue; }
+                                                                let px = fx_rect.left() + 3.0 + frac * (fx_rect.width() - 6.0);
+                                                                xp.line_segment(
+                                                                    [pos2(px, fx_rect.top()), pos2(px, fx_rect.top() + 3.0)],
+                                                                    Stroke::new(0.8_f32, Color32::from_gray(90)),
+                                                                );
+                                                                let g = xp.layout_no_wrap(fmt_tick(tv), tick_font.clone(), Color32::from_gray(30));
+                                                                let center = pos2(px, fx_rect.top() + 4.0 + g.size().x * 0.5);
+                                                                let pos = center - g.size() * 0.5;
+                                                                xp.add(
+                                                                    egui::epaint::TextShape::new(pos, g, Color32::from_gray(30))
+                                                                        .with_angle_and_anchor(-std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    if let Some(fname) = self.importance.factors.get(fi) {
+                                                        xp.text(
+                                                            pos2(fx_rect.center().x, fx_rect.top() + m_xtick_h + 9.0),
+                                                            egui::Align2::CENTER_CENTER,
+                                                            fname,
+                                                            title_font.clone(),
+                                                            Color32::from_gray(20),
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    });
+                                });
+                        }
                     });
                 }
 
@@ -2121,233 +2356,393 @@ impl FitProfilersState {
 
     fn show_optimization_panel(&mut self, ui: &mut Ui, busy: bool) -> Option<Value> {
         let mut req = None;
+        let mut limits_or_factors_changed = false;
         egui::CollapsingHeader::new(t("Optimization", "优化"))
             .id_salt("sls_optimization_panel")
             .default_open(true)
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
+                    // Left action rail matching reference Optimization control panel
                     ui.vertical(|ui| {
-                        ui.set_width(148.0);
-                        if ui.add_enabled(!busy, egui::Button::new(t("Maximize Desirability", "最大化意愿"))).clicked() {
+                        let btn_w = 166.0_f32;
+                        ui.set_width(btn_w);
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(t("Maximize Desirability", "最大化意愿")).min_size(vec2(btn_w, 24.0)),
+                            )
+                            .clicked()
+                        {
                             self.pending = true;
                             req = Some(self.build_optimize_request());
                         }
-                        if ui.add_enabled(!busy, egui::Button::new(t("Maximize & Remember", "最大化并记住"))).clicked() {
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(t("Maximize and Remember", "最大化并记住")).min_size(vec2(btn_w, 24.0)),
+                            )
+                            .clicked()
+                        {
                             let n = self.remembered.len() + 1;
                             self.remember_current(format!("Opt {n}"));
                             self.pending = true;
                             req = Some(self.build_optimize_request());
                         }
-                        if ui.button(t("Remember Settings", "记住设置")).clicked() {
+                        if ui
+                            .add(egui::Button::new(t("Remember Settings", "记住设置")).min_size(vec2(btn_w, 24.0)))
+                            .clicked()
+                        {
                             let n = self.remembered.len() + 1;
                             self.remember_current(format!("Setting {n}"));
                         }
-                        let has_eq = self.has_active_equality_constraints();
                         if ui
                             .add_enabled(
-                                !busy && !self.pending && has_eq,
-                                egui::Button::new(t("Compare Locked vs Free", "对比锁定 vs 自由最优")),
+                                !busy,
+                                egui::Button::new(t("Append Settings to Table", "将设置追加到表")).min_size(vec2(btn_w, 24.0)),
                             )
-                            .on_disabled_hover_text(t(
-                                "Add or enable at least one Equality / Phase-Lock group in the Factors tab.",
-                                "请先在“因子”选项卡中添加或启用至少一个等式/阶段锁定组。",
+                            .on_hover_text(t(
+                                "Save current factor & predicted response settings into Remembered Settings",
+                                "将当前因子设置与预测响应记录到已记住设置列表",
                             ))
                             .clicked()
                         {
-                            self.pending = true;
-                            req = Some(self.build_compare_opt_request());
+                            let n = self.remembered.len() + 1;
+                            self.remember_current(format!("Appended {n}"));
+                        }
+                        ui.add_space(2.0);
+                        ui.checkbox(&mut self.show_desirability, t("Show Desirability Functions", "显示意愿函数"));
+                        if self.has_active_equality_constraints() {
+                            ui.add_space(4.0);
+                            if ui
+                                .add_enabled(
+                                    !busy && !self.pending,
+                                    egui::Button::new(t("Compare Locked vs Free", "对比锁定 vs 自由最优")).min_size(vec2(btn_w, 24.0)),
+                                )
+                                .clicked()
+                            {
+                                self.pending = true;
+                                req = Some(self.build_compare_opt_request());
+                            }
                         }
                     });
-                    ui.separator();
+
+                    ui.add_space(12.0);
+
+                    // Right tabbed container (Responses | Factors | Maximization Options)
                     ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.opt_tab, OptTab::Responses, t("Responses", "响应"));
-                            ui.selectable_value(&mut self.opt_tab, OptTab::Factors, t("Factors", "因子"));
-                            ui.selectable_value(&mut self.opt_tab, OptTab::Options, t("Maximization Options", "最大化选项"));
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let tab_btn = |ui: &mut Ui, active: bool, label: &str| -> egui::Response {
+                                let fill = if active { Color32::WHITE } else { Color32::from_gray(236) };
+                                let txt_col = if active { Color32::from_gray(20) } else { Color32::from_gray(95) };
+                                ui.add(
+                                    egui::Button::new(egui::RichText::new(label).color(txt_col))
+                                        .fill(fill)
+                                        .stroke(Stroke::new(0.8_f32, Color32::from_gray(195))),
+                                )
+                            };
+                            if tab_btn(ui, self.opt_tab == OptTab::Responses, t("Responses", "响应")).clicked() {
+                                self.opt_tab = OptTab::Responses;
+                            }
+                            if tab_btn(ui, self.opt_tab == OptTab::Factors, t("Factors", "因子")).clicked() {
+                                self.opt_tab = OptTab::Factors;
+                            }
+                            if tab_btn(ui, self.opt_tab == OptTab::Options, t("Maximization Options", "最大化选项")).clicked() {
+                                self.opt_tab = OptTab::Options;
+                            }
                         });
-                        ui.separator();
-                        match self.opt_tab {
-                            OptTab::Responses => {
-                                egui::Grid::new("opt_resp_grid").striped(true).show(ui, |ui| {
-                                    ui.strong(t("Response", "响应"));
-                                    ui.strong(t("Goal", "目标"));
-                                    ui.strong(t("Low", "下限"));
-                                    ui.strong(t("Target", "目标值"));
-                                    ui.strong(t("High", "上限"));
-                                    ui.strong("d(L/M/H)");
-                                    ui.strong(t("Importance", "重要性"));
-                                    ui.strong(t("Show", "显示"));
-                                    ui.end_row();
-                                    for (i, r) in self.responses.iter_mut().enumerate() {
-                                        ui.label(&r.name);
-                                        egui::ComboBox::from_id_salt(("opt_goal", i))
-                                            .width(105.0)
-                                            .selected_text(&r.goal)
-                                            .show_ui(ui, |ui| {
-                                                for g in ["maximize", "minimize", "match_target", "none"] {
-                                                    ui.selectable_value(&mut r.goal, g.into(), g);
+                        egui::Frame::new()
+                            .fill(Color32::WHITE)
+                            .stroke(Stroke::new(0.8_f32, Color32::from_gray(195)))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                match self.opt_tab {
+                                    OptTab::Responses => {
+                                        egui::Grid::new("opt_resp_grid").spacing([10.0, 5.0]).show(ui, |ui| {
+                                            ui.strong(t("Response", "响应"));
+                                            ui.strong(t("Goal", "目标"));
+                                            ui.strong(t("Target", "目标值"));
+                                            ui.strong(t("Importance", "重要性"));
+                                            ui.strong(t("Show", "显示"));
+                                            ui.end_row();
+                                            for (i, r) in self.responses.iter_mut().enumerate() {
+                                                ui.label(&r.name);
+                                                let prev_goal = r.goal.clone();
+                                                egui::ComboBox::from_id_salt(("opt_goal", i))
+                                                    .width(108.0)
+                                                    .selected_text(goal_display_label(&r.goal))
+                                                    .show_ui(ui, |ui| {
+                                                        for g in ["maximize", "minimize", "match_target", "none"] {
+                                                            ui.selectable_value(&mut r.goal, g.into(), goal_display_label(g));
+                                                        }
+                                                    });
+                                                if r.goal != prev_goal {
+                                                    if r.goal == "minimize" && r.low_d < r.high_d {
+                                                        std::mem::swap(&mut r.low_d, &mut r.high_d);
+                                                    } else if r.goal == "maximize" && r.low_d > r.high_d {
+                                                        std::mem::swap(&mut r.low_d, &mut r.high_d);
+                                                    } else if r.goal == "match_target" {
+                                                        r.low_d = 0.0183;
+                                                        r.mid_d = 0.9819;
+                                                        r.high_d = 0.0183;
+                                                    }
+                                                    limits_or_factors_changed = true;
                                                 }
-                                            });
-                                        ui.add(egui::DragValue::new(&mut r.lower).max_decimals(4));
-                                        ui.add(egui::DragValue::new(&mut r.middle).max_decimals(4));
-                                        ui.add(egui::DragValue::new(&mut r.upper).max_decimals(4));
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 2.0;
-                                            ui.add(egui::DragValue::new(&mut r.low_d).range(0.0..=1.0).speed(0.01).max_decimals(3));
-                                            ui.add(egui::DragValue::new(&mut r.mid_d).range(0.0..=1.0).speed(0.01).max_decimals(3));
-                                            ui.add(egui::DragValue::new(&mut r.high_d).range(0.0..=1.0).speed(0.01).max_decimals(3));
-                                        });
-                                        ui.add(egui::DragValue::new(&mut r.importance).range(0.0..=100.0).max_decimals(3));
-                                        ui.checkbox(&mut r.show, "");
-                                        ui.end_row();
-                                    }
-                                });
-                            }
-                            OptTab::Factors => {
-                                egui::Grid::new("opt_fac_grid").striped(true).show(ui, |ui| {
-                                    ui.strong(t("Factor", "因子"));
-                                    ui.strong(t("Current", "当前"));
-                                    ui.strong(t("Lower", "下限"));
-                                    ui.strong(t("Upper", "上限"));
-                                    ui.strong(t("Lock", "锁定"));
-                                    ui.strong(t("Show", "显示"));
-                                    ui.end_row();
-                                    for f in &mut self.factors {
-                                        ui.label(&f.name);
-                                        if f.continuous {
-                                            ui.add(egui::DragValue::new(&mut f.current).max_decimals(4));
-                                            ui.add(egui::DragValue::new(&mut f.bound_low).max_decimals(4));
-                                            ui.add(egui::DragValue::new(&mut f.bound_high).max_decimals(4));
-                                        } else {
-                                            ui.label(&f.current_level);
-                                            ui.label("-");
-                                            ui.label("-");
-                                        }
-                                        ui.checkbox(&mut f.locked, "");
-                                        ui.checkbox(&mut f.show, "");
-                                        ui.end_row();
-                                    }
-                                });
-                                ui.add_space(6.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.strong(t(
-                                        "Equality / Phase-Lock Groups (e.g. T1 = T2 = T3)",
-                                        "等式约束 / 阶段锁定组 (如 T1 = T2 = T3)",
-                                    ));
-                                    if ui
-                                        .small_button(t("Auto-Detect Phases", "自动识别阶段组"))
-                                        .clicked()
-                                    {
-                                        self.detect_phase_groups();
-                                    }
-                                    if ui.small_button(t("+ Add Group", "+ 添加相等组")).clicked() {
-                                        self.equal_groups.push(EqualGroup {
-                                            members: Vec::new(),
-                                            enabled: true,
-                                        });
-                                    }
-                                });
-                                let cont_names: Vec<String> = self
-                                    .factors
-                                    .iter()
-                                    .filter(|f| f.continuous)
-                                    .map(|f| f.name.clone())
-                                    .collect();
-                                let mut rm_eg = None;
-                                for (gi, grp) in self.equal_groups.iter_mut().enumerate() {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.checkbox(&mut grp.enabled, "");
-                                        for fname in &cont_names {
-                                            let is_in = grp.members.contains(fname);
-                                            if ui.selectable_label(is_in, fname).clicked() {
-                                                if is_in {
-                                                    grp.members.retain(|x| x != fname);
+                                                if r.goal == "match_target" {
+                                                    if ui
+                                                        .add_sized(
+                                                            vec2(64.0, 20.0),
+                                                            egui::DragValue::new(&mut r.middle)
+                                                                .range(r.lower..=r.upper)
+                                                                .max_decimals(4),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        limits_or_factors_changed = true;
+                                                    }
                                                 } else {
-                                                    grp.members.push(fname.clone());
+                                                    egui::Frame::new()
+                                                        .fill(Color32::WHITE)
+                                                        .stroke(Stroke::new(0.8_f32, Color32::from_gray(175)))
+                                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                                        .show(ui, |ui| {
+                                                            ui.set_width(52.0);
+                                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                                ui.weak(".");
+                                                            });
+                                                        });
                                                 }
+                                                if ui
+                                                    .add_sized(
+                                                        vec2(72.0, 20.0),
+                                                        egui::DragValue::new(&mut r.importance)
+                                                            .range(0.0..=100.0)
+                                                            .speed(0.1)
+                                                            .max_decimals(3),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    limits_or_factors_changed = true;
+                                                }
+                                                ui.checkbox(&mut r.show, "");
+                                                ui.end_row();
                                             }
-                                        }
-                                        if grp.members.len() >= 2 {
-                                            ui.colored_label(
-                                                Color32::from_rgb(16, 98, 148),
-                                                grp.members.join(" = "),
-                                            );
-                                        } else {
-                                            ui.weak(t("pick ≥ 2 factors", "选择 ≥ 2 个因子"));
-                                        }
-                                        if ui.small_button("×").clicked() {
-                                            rm_eg = Some(gi);
-                                        }
-                                    });
-                                }
-                                if let Some(gi) = rm_eg {
-                                    self.equal_groups.remove(gi);
-                                }
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.strong(t("Linear Constraints", "线性约束"));
-                                    if ui.small_button(t("Add Linear Constraint", "添加线性约束")).clicked() {
-                                        let mut coeffs = BTreeMap::new();
-                                        for f in &self.factors {
-                                            if f.continuous {
-                                                coeffs.insert(f.name.clone(), "0".into());
+                                        });
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .button(t("Edit Desirabilities", "编辑意愿函数"))
+                                                .clicked()
+                                            {
+                                                self.edit_desirabilities_open = !self.edit_desirabilities_open;
                                             }
-                                        }
-                                        self.constraints.push(LinearConstraint { coeffs, rhs: "0".into(), sense: "le".into() });
-                                    }
-                                });
-                                let mut rm = None;
-                                for (ci, con) in self.constraints.iter_mut().enumerate() {
-                                    ui.horizontal_wrapped(|ui| {
-                                        for f in &self.factors {
-                                            if !f.continuous { continue; }
-                                            let entry = con.coeffs.entry(f.name.clone()).or_insert_with(|| "0".into());
-                                            let er = ui.add(egui::TextEdit::singleline(entry).desired_width(44.0));
-                                            crate::text_menu::attach(&er, entry, true);
-                                            ui.small(format!("× {} +", f.name));
-                                        }
-                                        egui::ComboBox::from_id_salt(("opt_con_sense", ci))
-                                            .width(42.0)
-                                            .selected_text(match con.sense.as_str() {
-                                                "eq" => "=",
-                                                "ge" => "≥",
-                                                _ => "≤",
-                                            })
-                                            .show_ui(ui, |ui| {
-                                                ui.selectable_value(&mut con.sense, "le".into(), "≤");
-                                                ui.selectable_value(&mut con.sense, "ge".into(), "≥");
-                                                ui.selectable_value(&mut con.sense, "eq".into(), "=");
+                                            if ui
+                                                .add_enabled(!busy, egui::Button::new(t("Save Desirabilities", "保存意愿设置")))
+                                                .clicked()
+                                            {
+                                                limits_or_factors_changed = true;
+                                            }
+                                        });
+                                        if self.edit_desirabilities_open {
+                                            ui.separator();
+                                            egui::Grid::new("opt_edit_desir_grid").striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
+                                                ui.strong(t("Response", "响应"));
+                                                ui.strong(t("Low", "下限"));
+                                                ui.strong(t("Middle", "中值"));
+                                                ui.strong(t("High", "上限"));
+                                                ui.strong("d(L/M/H)");
+                                                ui.end_row();
+                                                for r in &mut self.responses {
+                                                    ui.label(&r.name);
+                                                    limits_or_factors_changed |= ui.add(egui::DragValue::new(&mut r.lower).max_decimals(4)).changed();
+                                                    limits_or_factors_changed |= ui.add(egui::DragValue::new(&mut r.middle).max_decimals(4)).changed();
+                                                    limits_or_factors_changed |= ui.add(egui::DragValue::new(&mut r.upper).max_decimals(4)).changed();
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                                        limits_or_factors_changed |= ui.add(egui::DragValue::new(&mut r.low_d).range(0.0..=1.0).speed(0.01).max_decimals(4)).changed();
+                                                        limits_or_factors_changed |= ui.add(egui::DragValue::new(&mut r.mid_d).range(0.0..=1.0).speed(0.01).max_decimals(4)).changed();
+                                                        limits_or_factors_changed |= ui.add(egui::DragValue::new(&mut r.high_d).range(0.0..=1.0).speed(0.01).max_decimals(4)).changed();
+                                                    });
+                                                    ui.end_row();
+                                                }
                                             });
-                                        let rr = ui.add(egui::TextEdit::singleline(&mut con.rhs).desired_width(56.0));
-                                        crate::text_menu::attach(&rr, &mut con.rhs, true);
-                                        if ui.small_button("×").clicked() {
-                                            rm = Some(ci);
                                         }
-                                    });
+                                    }
+                                    OptTab::Factors => {
+                                        egui::Grid::new("opt_fac_grid").spacing([10.0, 5.0]).show(ui, |ui| {
+                                            ui.strong(t("Factor", "因子"));
+                                            ui.strong(t("Current", "当前"));
+                                            ui.strong(t("Lower Limit", "下限"));
+                                            ui.strong(t("Upper Limit", "上限"));
+                                            ui.strong(t("Lock", "锁定"));
+                                            ui.strong(t("Show", "显示"));
+                                            ui.end_row();
+                                            for f in &mut self.factors {
+                                                ui.label(&f.name);
+                                                if f.continuous {
+                                                    if ui
+                                                        .add_sized(
+                                                            vec2(72.0, 20.0),
+                                                            egui::DragValue::new(&mut f.current).max_decimals(5),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        limits_or_factors_changed = true;
+                                                    }
+                                                    ui.add_sized(vec2(72.0, 20.0), egui::DragValue::new(&mut f.bound_low).max_decimals(4));
+                                                    ui.add_sized(vec2(72.0, 20.0), egui::DragValue::new(&mut f.bound_high).max_decimals(4));
+                                                } else {
+                                                    ui.label(&f.current_level);
+                                                    ui.label("-");
+                                                    ui.label("-");
+                                                }
+                                                ui.checkbox(&mut f.locked, "");
+                                                ui.checkbox(&mut f.show, "");
+                                                ui.end_row();
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+                                        egui::CollapsingHeader::new(t("Linear Constraints", "线性约束"))
+                                            .id_salt("opt_linear_constraints_hdr")
+                                            .default_open(!self.constraints.is_empty())
+                                            .show(ui, |ui| {
+                                                if ui.small_button(t("Add Linear Constraint", "添加线性约束")).clicked() {
+                                                    let mut coeffs = BTreeMap::new();
+                                                    for f in &self.factors {
+                                                        if f.continuous {
+                                                            coeffs.insert(f.name.clone(), "0".into());
+                                                        }
+                                                    }
+                                                    self.constraints.push(LinearConstraint { coeffs, rhs: "0".into(), sense: "le".into() });
+                                                }
+                                                let mut rm = None;
+                                                for (ci, con) in self.constraints.iter_mut().enumerate() {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        for f in &self.factors {
+                                                            if !f.continuous { continue; }
+                                                            let entry = con.coeffs.entry(f.name.clone()).or_insert_with(|| "0".into());
+                                                            let er = ui.add(egui::TextEdit::singleline(entry).desired_width(44.0));
+                                                            crate::text_menu::attach(&er, entry, true);
+                                                            ui.small(format!("× {} +", f.name));
+                                                        }
+                                                        egui::ComboBox::from_id_salt(("opt_con_sense", ci))
+                                                            .width(42.0)
+                                                            .selected_text(match con.sense.as_str() {
+                                                                "eq" => "=",
+                                                                "ge" => "≥",
+                                                                _ => "≤",
+                                                            })
+                                                            .show_ui(ui, |ui| {
+                                                                ui.selectable_value(&mut con.sense, "le".into(), "≤");
+                                                                ui.selectable_value(&mut con.sense, "ge".into(), "≥");
+                                                                ui.selectable_value(&mut con.sense, "eq".into(), "=");
+                                                            });
+                                                        let rr = ui.add(egui::TextEdit::singleline(&mut con.rhs).desired_width(56.0));
+                                                        crate::text_menu::attach(&rr, &mut con.rhs, true);
+                                                        if ui.small_button("×").clicked() {
+                                                            rm = Some(ci);
+                                                        }
+                                                    });
+                                                }
+                                                if let Some(ci) = rm {
+                                                    self.constraints.remove(ci);
+                                                }
+                                            });
+                                        egui::CollapsingHeader::new(t(
+                                            "Equality / Phase-Lock Groups (e.g. T1 = T2 = T3)",
+                                            "等式约束 / 阶段锁定组 (如 T1 = T2 = T3)",
+                                        ))
+                                        .id_salt("opt_eq_groups_hdr")
+                                        .default_open(!self.equal_groups.is_empty())
+                                        .show(ui, |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                if ui
+                                                    .small_button(t("Auto-Detect Phases", "自动识别阶段组"))
+                                                    .clicked()
+                                                {
+                                                    self.detect_phase_groups();
+                                                }
+                                                if ui.small_button(t("+ Add Group", "+ 添加相等组")).clicked() {
+                                                    self.equal_groups.push(EqualGroup {
+                                                        members: Vec::new(),
+                                                        enabled: true,
+                                                    });
+                                                }
+                                            });
+                                            let cont_names: Vec<String> = self
+                                                .factors
+                                                .iter()
+                                                .filter(|f| f.continuous)
+                                                .map(|f| f.name.clone())
+                                                .collect();
+                                            let mut rm_eg = None;
+                                            for (gi, grp) in self.equal_groups.iter_mut().enumerate() {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.checkbox(&mut grp.enabled, "");
+                                                    for fname in &cont_names {
+                                                        let is_in = grp.members.contains(fname);
+                                                        if ui.selectable_label(is_in, fname).clicked() {
+                                                            if is_in {
+                                                                grp.members.retain(|x| x != fname);
+                                                            } else {
+                                                                grp.members.push(fname.clone());
+                                                            }
+                                                        }
+                                                    }
+                                                    if grp.members.len() >= 2 {
+                                                        ui.colored_label(
+                                                            Color32::from_rgb(16, 98, 148),
+                                                            grp.members.join(" = "),
+                                                        );
+                                                    } else {
+                                                        ui.weak(t("pick ≥ 2 factors", "选择 ≥ 2 个因子"));
+                                                    }
+                                                    if ui.small_button("×").clicked() {
+                                                        rm_eg = Some(gi);
+                                                    }
+                                                });
+                                            }
+                                            if let Some(gi) = rm_eg {
+                                                self.equal_groups.remove(gi);
+                                            }
+                                        });
+                                    }
+                                    OptTab::Options => {
+                                        egui::Grid::new("opt_opts_grid").spacing([16.0, 6.0]).show(ui, |ui| {
+                                            ui.label(t("Number of Trips", "往返次数"));
+                                            let r1 = ui.add(egui::TextEdit::singleline(&mut self.trips).desired_width(96.0));
+                                            crate::text_menu::attach(&r1, &mut self.trips, true);
+                                            ui.end_row();
+                                            ui.label(t("Maximum Iterations", "最多迭代次数"));
+                                            let r2 = ui.add(egui::TextEdit::singleline(&mut self.max_iter).desired_width(96.0));
+                                            crate::text_menu::attach(&r2, &mut self.max_iter, true);
+                                            ui.end_row();
+                                            ui.label(t("Convergence Tolerance", "收敛容差"));
+                                            let r3 = ui.add(egui::TextEdit::singleline(&mut self.tol).desired_width(96.0));
+                                            crate::text_menu::attach(&r3, &mut self.tol, true);
+                                            ui.end_row();
+                                            ui.label(t("Maximum Cycles", "最多循环数"));
+                                            let r4 = ui.add(egui::TextEdit::singleline(&mut self.max_cycles).desired_width(96.0));
+                                            crate::text_menu::attach(&r4, &mut self.max_cycles, true);
+                                            ui.end_row();
+                                        });
+                                        ui.add_space(6.0);
+                                        ui.checkbox(
+                                            &mut self.save_iter_log,
+                                            t("Save Iterations to a log data table", "将迭代过程保存到日志数据表"),
+                                        );
+                                    }
                                 }
-                                if let Some(ci) = rm {
-                                    self.constraints.remove(ci);
-                                }
-                            }
-                            OptTab::Options => {
-                                egui::Grid::new("opt_opts_grid").show(ui, |ui| {
-                                    ui.label(t("Trips (multi-start):", "往返次数 (Trips):"));
-                                    let r1 = ui.add(egui::TextEdit::singleline(&mut self.trips).desired_width(80.0));
-                                    crate::text_menu::attach(&r1, &mut self.trips, true);
-                                    ui.end_row();
-                                    ui.label(t("Max Iterations:", "最多迭代次数:"));
-                                    let r2 = ui.add(egui::TextEdit::singleline(&mut self.max_iter).desired_width(80.0));
-                                    crate::text_menu::attach(&r2, &mut self.max_iter, true);
-                                    ui.end_row();
-                                    ui.label(t("Convergence Tolerance:", "收敛容差:"));
-                                    let r3 = ui.add(egui::TextEdit::singleline(&mut self.tol).desired_width(80.0));
-                                    crate::text_menu::attach(&r3, &mut self.tol, true);
-                                    ui.end_row();
-                                });
-                            }
-                        }
+                            });
                     });
                 });
+                if limits_or_factors_changed && req.is_none() && !busy && !self.pending {
+                    self.pending = true;
+                    req = Some(self.build_profile_request());
+                }
                 if let Some(comp) = self.comparison.clone() {
                     ui.separator();
                     let eq_desc = comp

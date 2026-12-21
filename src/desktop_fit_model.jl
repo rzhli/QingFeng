@@ -270,7 +270,7 @@ function _build_sls_profile_payload(table::DataTable, fits::Vector{QFStats.FitMo
         half = (isfinite(q) && isfinite(se)) ? q * se : 0.0
         lim = limits[i]
         dval = QFStats.desirability(pred, lim.goal; lower = lim.lower, middle = lim.middle, upper = lim.upper,
-                                      low_d = lim.low_d, mid_d = lim.mid_d, high_d = lim.high_d)
+                                      low_d = lim.low_d, mid_d = lim.mid_d, high_d = lim.high_d, smooth = true)
         push!(ds, dval)
         col = column(table, fit.response)
         uprop = get_property(col, Units)
@@ -396,6 +396,65 @@ function _build_sls_profile_payload(table::DataTable, fits::Vector{QFStats.FitMo
     )
     if include_importance
         vi = QFStats.variable_importance(fits; dt = table, n_samples = 2048)
+        # Marginal Model Plots: E_{X_{-j}}[y_r(x_j, X_{-j})] and SD over uniform inputs
+        m_n = length(fits)
+        d_n = length(factors)
+        rng_m = QFData.Random.MersenneTwister(20261220)
+        M_draw = 48
+        A_m = Matrix{Any}(undef, M_draw, d_n)
+        for (j, f) in enumerate(factors)
+            if f.continuous
+                span = f.high - f.low
+                for i in 1:M_draw; A_m[i, j] = f.low + rand(rng_m) * span; end
+            else
+                nl = length(f.levels)
+                for i in 1:M_draw; A_m[i, j] = f.levels[rand(rng_m, 1:nl)]; end
+            end
+        end
+        marg_xs = Vector{Vector{Float64}}(undef, d_n)
+        marg_means = [Vector{Vector{Float64}}(undef, d_n) for _ in 1:m_n]
+        marg_sds = [Vector{Vector{Float64}}(undef, d_n) for _ in 1:m_n]
+        sdict_m = Dict{Symbol,Any}()
+        for (j, f) in enumerate(factors)
+            grid_vals = f.continuous ? collect(range(f.low, f.high; length = 21)) : collect(1.0:length(f.levels))
+            marg_xs[j] = grid_vals
+            ng = length(grid_vals)
+            m_arr = [Vector{Float64}(undef, ng) for _ in 1:m_n]
+            s_arr = [Vector{Float64}(undef, ng) for _ in 1:m_n]
+            for g in 1:ng
+                sums = zeros(Float64, m_n)
+                sq_sums = zeros(Float64, m_n)
+                cnts = zeros(Int, m_n)
+                for i in 1:M_draw
+                    for k in 1:d_n
+                        sdict_m[factors[k].name] = (k == j) ? (f.continuous ? grid_vals[g] : f.levels[g]) : A_m[i, k]
+                    end
+                    for r in 1:m_n
+                        pr, _ = QFStats.predict_at(fits[r], sdict_m; dt = table)
+                        if isfinite(pr)
+                            sums[r] += pr
+                            sq_sums[r] += pr * pr
+                            cnts[r] += 1
+                        end
+                    end
+                end
+                for r in 1:m_n
+                    if cnts[r] > 0
+                        mu = sums[r] / cnts[r]
+                        v = max(sq_sums[r] / cnts[r] - mu * mu, 0.0)
+                        m_arr[r][g] = mu
+                        s_arr[r][g] = sqrt(v)
+                    else
+                        m_arr[r][g] = 0.0
+                        s_arr[r][g] = 0.0
+                    end
+                end
+            end
+            for r in 1:m_n
+                marg_means[r][j] = m_arr[r]
+                marg_sds[r][j] = s_arr[r]
+            end
+        end
         out["variable_importance"] = Dict{String,Any}(
             "factors" => String.(vi.factors),
             "responses" => String.(vi.responses),
@@ -403,6 +462,11 @@ function _build_sls_profile_payload(table::DataTable, fits::Vector{QFStats.FitMo
             "overall_total" => vi.overall_total,
             "main" => [vec(vi.main[r, :]) for r in 1:length(vi.responses)],
             "total" => [vec(vi.total[r, :]) for r in 1:length(vi.responses)],
+            "marginal" => Dict{String,Any}(
+                "xs" => marg_xs,
+                "means" => marg_means,
+                "sds" => marg_sds,
+            ),
         )
     end
     return out
@@ -1218,13 +1282,17 @@ function _desktop_formula_profiler_from_script(table::Union{Nothing,DataTable}, 
     factor_order = String[]
     settings = Dict{Symbol,Any}()
     factor_ranges = Dict{Symbol,Tuple{Float64,Float64}}()
+    factor_show = Dict{Symbol,Bool}()
+    factor_lock = Dict{Symbol,Bool}()
+    term_value_seen = Set{String}()
     show_importance = false
     show_optimization = false
+    use_se_formula = true
 
     function parse_limits_list(yname::String, lst)
         items = (lst isa Expr && lst.head === :list) ? lst.args : Any[lst]
         lo = NaN; mid = NaN; hi = NaN
-        ld = 0.0183; md = 0.5; hd = 0.9819
+        ld = NaN; md = NaN; hd = NaN
         goal = :maximize; imp = 1.0
         for it in items
             it isa Expr && it.head === :call && !isempty(it.args) || continue
@@ -1254,8 +1322,12 @@ function _desktop_formula_profiler_from_script(table::Union{Nothing,DataTable}, 
         if isfinite(lo) && isfinite(hi)
             lo < hi || (hi = lo + 1.0)
             isfinite(mid) || (mid = (lo + hi) / 2)
+            def1, def2, def3 = QFStats._default_desirability_points(goal)
             limits[yname] = (goal = goal, lower = lo, middle = clamp(mid, lo, hi), upper = hi,
-                             importance = imp, low_d = ld, mid_d = md, high_d = hd)
+                             importance = imp,
+                             low_d = isfinite(ld) ? ld : def1,
+                             mid_d = isfinite(md) ? md : def2,
+                             high_d = isfinite(hd) ? hd : def3)
         end
     end
 
@@ -1274,6 +1346,8 @@ function _desktop_formula_profiler_from_script(table::Union{Nothing,DataTable}, 
                     show_importance = _fp_ast_flag(a)
                 elseif h === :optimizationcontrolpanel
                     show_optimization = _fp_ast_flag(a)
+                elseif h === :useseformula
+                    use_se_formula = _fp_ast_flag(a)
                 elseif h === :reorderxvariables
                     for x in a.args[2:end]
                         x isa Expr && x.head === :col && push!(factor_order, String(x.args[1]))
@@ -1283,7 +1357,9 @@ function _desktop_formula_profiler_from_script(table::Union{Nothing,DataTable}, 
                         tv isa Expr && tv.head === :apply && length(tv.args) >= 2 || continue
                         col = tv.args[1]
                         col isa Expr && col.head === :col || continue
-                        fname = Symbol(String(col.args[1]))
+                        cname = String(col.args[1])
+                        fname = Symbol(cname)
+                        push!(term_value_seen, cname)
                         v = _fp_ast_num(tv.args[2])
                         if v !== nothing
                             settings[fname] = v
@@ -1297,6 +1373,10 @@ function _desktop_formula_profiler_from_script(table::Union{Nothing,DataTable}, 
                                 mv = _fp_ast_num(opt.args[2]); mv === nothing || (rlo = mv)
                             elseif opt.args[1] === :max
                                 mv = _fp_ast_num(opt.args[2]); mv === nothing || (rhi = mv)
+                            elseif opt.args[1] === :show
+                                factor_show[fname] = _fp_ast_flag(opt)
+                            elseif opt.args[1] === :lock
+                                factor_lock[fname] = _fp_ast_flag(opt)
                             end
                         end
                         if isfinite(rlo) || isfinite(rhi)
@@ -1335,16 +1415,32 @@ function _desktop_formula_profiler_from_script(table::Union{Nothing,DataTable}, 
     end
     isempty(used_cols) && return nothing
 
-    # Order factors: Reorder X Variables first (keeping only columns present in table & used),
-    # then remaining used columns in table order.
+    # Identify blocking/random categorical factors omitted from explicit Term Value(...) so they
+    # evaluate at their population-marginal neutral branch (0 in Match/Design Nom) instead of
+    # appearing as an active Profiler column.
+    marginal_factors = Set{Symbol}()
+    if !isempty(term_value_seen)
+        for f in used_cols
+            has_column(table, f) || continue
+            if !(f in term_value_seen)
+                col = column(table, f)
+                if !(col.modeling_type === :Continuous && col.data_type === :Numeric)
+                    push!(marginal_factors, Symbol(f))
+                end
+            end
+        end
+    end
+
+    # Order factors: Reorder X Variables first (keeping only active columns present in table & used),
+    # then remaining active used columns in table order.
     ordered_factors = String[]
     for f in factor_order
-        if f in used_seen && has_column(table, f) && !(f in ordered_factors)
+        if f in used_seen && !(Symbol(f) in marginal_factors) && has_column(table, f) && !(f in ordered_factors)
             push!(ordered_factors, f)
         end
     end
     for f in used_cols
-        if has_column(table, f) && !(f in ordered_factors)
+        if !(Symbol(f) in marginal_factors) && has_column(table, f) && !(f in ordered_factors)
             push!(ordered_factors, f)
         end
     end
@@ -1355,6 +1451,10 @@ function _desktop_formula_profiler_from_script(table::Union{Nothing,DataTable}, 
         formulas = formulas,
         asts = asts,
         factors = ordered_factors,
+        marginal_factors = marginal_factors,
+        factor_show = factor_show,
+        factor_lock = factor_lock,
+        use_se_formula = use_se_formula,
         limits = limits,
         settings = settings,
         factor_ranges = factor_ranges,
@@ -1418,9 +1518,10 @@ function _fp_default_limit(table::DataTable, yname::String,
         lo < hi || (hi = lo + 1.0)
         mid = rl.middle === nothing ? (lo + hi) / 2 : clamp(Float64(rl.middle), lo, hi)
         imp = rl.importance === nothing ? 1.0 : max(0.0, Float64(rl.importance))
-        ld = rl.low_d === nothing ? 0.0183 : Float64(rl.low_d)
-        md = rl.mid_d === nothing ? 0.5 : Float64(rl.mid_d)
-        hd = rl.high_d === nothing ? 0.9819 : Float64(rl.high_d)
+        def1, def2, def3 = QFStats._default_desirability_points(g)
+        ld = rl.low_d === nothing ? def1 : Float64(rl.low_d)
+        md = rl.mid_d === nothing ? def2 : Float64(rl.mid_d)
+        hd = rl.high_d === nothing ? def3 : Float64(rl.high_d)
         return (goal = g, lower = lo, middle = mid, upper = hi, importance = imp, low_d = ld, mid_d = md, high_d = hd)
     end
     return (goal = :maximize, lower = lo_d, middle = (lo_d + hi_d) / 2, upper = hi_d, importance = 1.0,
@@ -1433,7 +1534,7 @@ struct _FormulaEvalCtx
     cols::Dict{Symbol,AbstractVector}
 end
 
-function _make_formula_eval_ctx(factors)
+function _make_formula_eval_ctx(factors; marginal_factors::AbstractSet{Symbol} = Set{Symbol}())
     cols = Column[]
     cmap = Dict{Symbol,AbstractVector}()
     for f in factors
@@ -1446,6 +1547,12 @@ function _make_formula_eval_ctx(factors)
             push!(cols, Column(String(f.name), v; data_type = :Character, modeling_type = :Nominal))
             cmap[f.name] = v
         end
+    end
+    for mf in marginal_factors
+        haskey(cmap, mf) && continue
+        v = Union{Missing,String}[missing]
+        push!(cols, Column(String(mf), v; data_type = :Character, modeling_type = :Nominal))
+        cmap[mf] = v
     end
     dt = DataTable("_fp_eval"; columns = cols)
     env = QFData.FormulaEnv(dt)
@@ -1508,6 +1615,10 @@ function _desktop_formula_profiler_run(table::DataTable, spec)
         :formulas => spec.formulas,
         :asts => spec.asts,
         :factors => spec.factors,
+        :marginal_factors => spec.marginal_factors,
+        :factor_show => spec.factor_show,
+        :factor_lock => spec.factor_lock,
+        :use_se_formula => spec.use_se_formula,
         :limits => spec.limits,
         :settings => spec.settings,
         :factor_ranges => spec.factor_ranges,
@@ -1575,7 +1686,8 @@ end
 
 function _fp_compile_emit!(ops::Vector{UInt8}, args::Vector{Int32}, consts::Vector{Float64},
                            lut_cols::Vector{Int32}, luts::Vector{Vector{Float64}}, lut_defs::Vector{Float64},
-                           col_map::Dict{String,Int}, factors, e)::Bool
+                           col_map::Dict{String,Int}, factors, e,
+                           marginal_factors::AbstractSet{Symbol} = Set{Symbol}())::Bool
     if e === missing
         push!(consts, NaN)
         push!(ops, _FP_OP_CONST); push!(args, Int32(length(consts)))
@@ -1606,38 +1718,38 @@ function _fp_compile_emit!(ops::Vector{UInt8}, args::Vector{Int32}, consts::Vect
         push!(ops, _FP_OP_VAR); push!(args, Int32(idx))
         return true
     elseif h === :block && length(e.args) == 1
-        return _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, e.args[1])
+        return _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, e.args[1], marginal_factors)
     elseif h === :call && !isempty(e.args)
         fn = e.args[1]
         cargs = @view e.args[2:end]
         na = length(cargs)
         if fn === :add && na >= 2
-            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[1]) || return false
+            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[1], marginal_factors) || return false
             for k in 2:na
-                _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[k]) || return false
+                _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[k], marginal_factors) || return false
                 push!(ops, _FP_OP_ADD); push!(args, Int32(0))
             end
             return true
         elseif fn === :subtract && na == 2
-            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[1]) || return false
-            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[2]) || return false
+            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[1], marginal_factors) || return false
+            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[2], marginal_factors) || return false
             push!(ops, _FP_OP_SUB); push!(args, Int32(0))
             return true
         elseif fn === :multiply && na >= 2
-            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[1]) || return false
+            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[1], marginal_factors) || return false
             for k in 2:na
-                _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[k]) || return false
+                _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[k], marginal_factors) || return false
                 push!(ops, _FP_OP_MUL); push!(args, Int32(0))
             end
             return true
         elseif fn === :divide && na == 2
-            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[1]) || return false
-            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[2]) || return false
+            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[1], marginal_factors) || return false
+            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[2], marginal_factors) || return false
             push!(ops, _FP_OP_DIV); push!(args, Int32(0))
             return true
         elseif fn === :power && na == 2
-            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[1]) || return false
-            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[2]) || return false
+            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[1], marginal_factors) || return false
+            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[2], marginal_factors) || return false
             push!(ops, _FP_OP_POW); push!(args, Int32(0))
             return true
         elseif na == 1
@@ -1651,16 +1763,13 @@ function _fp_compile_emit!(ops::Vector{UInt8}, args::Vector{Int32}, consts::Vect
                  fn === :cos ? _FP_OP_COS :
                  fn === :tan ? _FP_OP_TAN : UInt8(0)
             op == UInt8(0) && return false
-            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[1]) || return false
+            _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, cargs[1], marginal_factors) || return false
             push!(ops, op); push!(args, Int32(0))
             return true
         elseif (fn === :match || fn === :matchmz) && na >= 3
             key_expr = cargs[1]
             (key_expr isa Expr && key_expr.head === :col && length(key_expr.args) == 1) || return false
-            idx = get(col_map, String(key_expr.args[1]), 0)
-            idx == 0 && return false
-            fac = factors[idx]
-            fac.continuous && return false
+            kname = String(key_expr.args[1])
             has_default = iseven(na)
             def_val = if has_default
                 dv = _fp_const_num(cargs[na])
@@ -1669,6 +1778,18 @@ function _fp_compile_emit!(ops::Vector{UInt8}, args::Vector{Int32}, consts::Vect
             else
                 NaN
             end
+            idx = get(col_map, kname, 0)
+            if idx == 0
+                # Marginalized blocking/random factor: evaluate at neutral/default branch (0)
+                if Symbol(kname) in marginal_factors
+                    push!(consts, isfinite(def_val) ? def_val : 0.0)
+                    push!(ops, _FP_OP_CONST); push!(args, Int32(length(consts)))
+                    return true
+                end
+                return false
+            end
+            fac = factors[idx]
+            fac.continuous && return false
             lut = fill(def_val, length(fac.levels))
             matched = falses(length(fac.levels))
             pair_end = has_default ? (na - 1) : na
@@ -1697,14 +1818,15 @@ function _fp_compile_emit!(ops::Vector{UInt8}, args::Vector{Int32}, consts::Vect
     return false
 end
 
-function _compile_formula(ast, col_map::Dict{String,Int}, factors)::Union{Nothing,_CompiledFormula}
+function _compile_formula(ast, col_map::Dict{String,Int}, factors;
+                          marginal_factors::AbstractSet{Symbol} = Set{Symbol}())::Union{Nothing,_CompiledFormula}
     ops = UInt8[]
     args = Int32[]
     consts = Float64[]
     lut_cols = Int32[]
     luts = Vector{Float64}[]
     lut_defs = Float64[]
-    ok = _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, ast)
+    ok = _fp_compile_emit!(ops, args, consts, lut_cols, luts, lut_defs, col_map, factors, ast, marginal_factors)
     ok || return nothing
     # Compute exact stack high-water mark so evaluation never resizes
     sp = 0
@@ -1722,7 +1844,8 @@ function _compile_formula(ast, col_map::Dict{String,Int}, factors)::Union{Nothin
     return _CompiledFormula(ops, args, consts, lut_cols, luts, lut_defs, max_sp)
 end
 
-function _try_compile_formula_set(factors, asts::Vector{Any})::Union{Nothing,_CompiledFormulaSet}
+function _try_compile_formula_set(factors, asts::Vector{Any};
+                                  marginal_factors::AbstractSet{Symbol} = Set{Symbol}())::Union{Nothing,_CompiledFormulaSet}
     d = length(factors)
     fnames = Vector{Symbol}(undef, d)
     continuous = Vector{Bool}(undef, d)
@@ -1743,12 +1866,203 @@ function _try_compile_formula_set(factors, asts::Vector{Any})::Union{Nothing,_Co
     formulas = Vector{_CompiledFormula}(undef, length(asts))
     max_sp = 1
     for (i, ast) in enumerate(asts)
-        cf = _compile_formula(ast, col_map, factors)
+        cf = _compile_formula(ast, col_map, factors; marginal_factors = marginal_factors)
         cf === nothing && return nothing
         formulas[i] = cf
         cf.max_stack > max_sp && (max_sp = cf.max_stack)
     end
     return _CompiledFormulaSet(fnames, continuous, level_maps, formulas, Vector{Float64}(undef, max_sp), Vector{Float64}(undef, d))
+end
+
+struct _CompiledSEFormula
+    t_crit::Float64
+    cov_scaled::Matrix{Float64}
+    terms::Vector{_CompiledFormula}
+    xbuf::Vector{Float64}
+    stack::Vector{Float64}
+end
+
+function _fp_const_compiled(val::Float64)
+    return _CompiledFormula(UInt8[_FP_OP_CONST], Int32[1], Float64[val], Int32[], Vector{Float64}[], Float64[], 1)
+end
+
+function _fp_split_top_commas(s::AbstractString)
+    parts = String[]
+    depth = 0
+    in_str = false
+    buf = IOBuffer()
+    for ch in s
+        if ch == '"'
+            in_str = !in_str
+            write(buf, ch)
+        elseif !in_str
+            if ch == '(' || ch == '[' || ch == '{'
+                depth += 1
+                write(buf, ch)
+            elseif ch == ')' || ch == ']' || ch == '}'
+                depth -= 1
+                write(buf, ch)
+            elseif ch == ',' && depth == 0
+                t = strip(String(take!(buf)))
+                isempty(t) || push!(parts, t)
+            else
+                write(buf, ch)
+            end
+        else
+            write(buf, ch)
+        end
+    end
+    t = strip(String(take!(buf)))
+    isempty(t) || push!(parts, t)
+    return parts
+end
+
+function _fp_find_mean_ci_formula(table::DataTable, yname::AbstractString)
+    norm_key(s) = replace(lowercase(strip(String(s))), r"\s+" => "")
+    s_raw = strip(String(yname))
+    sfx = replace(s_raw, r"^Pred\s+Formula\s+"i => "")
+    target_lo = norm_key("Lower 95% Mean " * sfx)
+    target_hi = norm_key("Upper 95% Mean " * sfx)
+    for col in table.columns
+        nk = norm_key(col.name)
+        if nk == target_lo || nk == target_hi
+            prop = get_property(col, Formula)
+            prop !== nothing && return string(prop.expr)
+        end
+    end
+    imap = _desktop_imported_formula_map(table)
+    for (k, v) in imap
+        nk = norm_key(k)
+        if nk == target_lo || nk == target_hi
+            return v
+        end
+    end
+    return nothing
+end
+
+function _fp_compile_se_formula(table::DataTable, yname::AbstractString,
+                                col_map::Dict{String,Int}, factors,
+                                marginal_factors::AbstractSet{Symbol})::Union{Nothing,_CompiledSEFormula}
+    fstr = _fp_find_mean_ci_formula(table, yname)
+    fstr === nothing && return nothing
+    m = match(
+        r"t\s+Quantile\(\s*1\s*-\s*([0-9.eE+-]+)\s*/\s*2\s*,\s*([0-9]+)\s*\)\)\s*\*\s*Sqrt\(\s*Vec\s+Quadratic\(\s*\[(.*?)\]\s*,\s*Matrix\(\s*\{\{(.*?)\}\}\s*\)\s*\)\s*\*\s*([0-9.eE+-]+)\s*\)"s,
+        fstr,
+    )
+    m === nothing && return nothing
+    alpha = tryparse(Float64, m.captures[1])
+    df = tryparse(Int, m.captures[2])
+    sigma2 = tryparse(Float64, m.captures[5])
+    (alpha === nothing || df === nothing || df < 1 || sigma2 === nothing || !(sigma2 >= 0.0)) && return nothing
+    t_crit = QFStats.Distributions.quantile(QFStats.Distributions.TDist(df), 1.0 - alpha / 2.0)
+
+    row_strs = split(m.captures[3], ',')
+    rows = Vector{Vector{Float64}}()
+    for rs in row_strs
+        toks = split(strip(rs))
+        isempty(toks) && continue
+        rv = Float64[]
+        for tok in toks
+            v = tryparse(Float64, tok)
+            v === nothing && return nothing
+            push!(rv, v)
+        end
+        push!(rows, rv)
+    end
+    p = length(rows)
+    p == 0 && return nothing
+    all(r -> length(r) == p, rows) || return nothing
+    cov_scaled = Matrix{Float64}(undef, p, p)
+    @inbounds for i in 1:p, j in 1:p
+        cov_scaled[i, j] = rows[i][j] * sigma2
+    end
+
+    raw_terms = _fp_split_top_commas(m.captures[4])
+    terms = _CompiledFormula[]
+    max_sp = 1
+    for rt in raw_terms
+        if startswith(rt, "Design Nom(")
+            dm = match(r"^Design\s+Nom\(\s*:([^,\s]+)\s*,\s*\{(.*)\}\s*\)$"s, rt)
+            dm === nothing && return nothing
+            cname = strip(dm.captures[1])
+            lvls = String[strip(strip(lv), '"') for lv in _fp_split_top_commas(dm.captures[2])]
+            nlev = length(lvls)
+            nlev >= 2 || continue
+            cidx = get(col_map, cname, 0)
+            if cidx == 0
+                if Symbol(cname) in marginal_factors
+                    for _ in 1:(nlev - 1)
+                        push!(terms, _fp_const_compiled(0.0))
+                    end
+                    continue
+                end
+                return nothing
+            end
+            fac = factors[cidx]
+            fac.continuous && return nothing
+            for k in 1:(nlev - 1)
+                lut = zeros(Float64, length(fac.levels))
+                for (li, flv) in enumerate(fac.levels)
+                    if flv == lvls[k]
+                        lut[li] = 1.0
+                    elseif flv == lvls[nlev]
+                        lut[li] = -1.0
+                    end
+                end
+                push!(terms, _CompiledFormula(UInt8[_FP_OP_MATCH_LUT], Int32[1], Float64[], Int32[cidx], Vector{Float64}[lut], Float64[0.0], 1))
+            end
+        else
+            m_hdp = match(r"^H\s+Direct\s+Product\((.*)\)$"s, rt)
+            rewritten = if m_hdp !== nothing
+                hparts = _fp_split_top_commas(m_hdp.captures[1])
+                length(hparts) == 2 ? "((" * hparts[1] * ") * (" * hparts[2] * "))" : rt
+            else
+                rt
+            end
+            ast = try
+                QFData.parse_formula(rewritten)
+            catch
+                return nothing
+            end
+            cf = _compile_formula(ast, col_map, factors; marginal_factors = marginal_factors)
+            cf === nothing && return nothing
+            push!(terms, cf)
+            cf.max_stack > max_sp && (max_sp = cf.max_stack)
+        end
+    end
+    length(terms) == p || return nothing
+    return _CompiledSEFormula(t_crit, cov_scaled, terms, Vector{Float64}(undef, p), Vector{Float64}(undef, max_sp))
+end
+
+function _fp_compile_se_set(table::DataTable, ys::Vector{String}, factors,
+                            marginal_factors::AbstractSet{Symbol})
+    col_map = Dict{String,Int}(String(f.name) => j for (j, f) in enumerate(factors))
+    return Union{Nothing,_CompiledSEFormula}[
+        _fp_compile_se_formula(table, y, col_map, factors, marginal_factors) for y in ys
+    ]
+end
+
+@inline function _eval_compiled_se(se::_CompiledSEFormula, x::Vector{Float64})::Tuple{Float64,Float64}
+    terms = se.terms
+    xbuf = se.xbuf
+    stack = se.stack
+    p = length(terms)
+    @inbounds for i in 1:p
+        xbuf[i] = _eval_compiled(terms[i], x, stack)
+    end
+    C = se.cov_scaled
+    q = 0.0
+    @inbounds for j in 1:p
+        xj = xbuf[j]
+        xj == 0.0 && continue
+        s = 0.0
+        for i in 1:p
+            s += xbuf[i] * C[i, j]
+        end
+        q += s * xj
+    end
+    sv = sqrt(max(q, 0.0))
+    return (sv, se.t_crit * sv)
 end
 
 @inline function _eval_compiled(cf::_CompiledFormula, x::Vector{Float64}, stack::Vector{Float64})::Float64
@@ -1910,6 +2224,48 @@ function _fp_variable_importance_compiled(cset::_CompiledFormulaSet, factors, ys
     end
     overall_main = Float64[sum(@view(main_mat[:, j])) / m for j in 1:d]
     overall_total = Float64[sum(@view(total_mat[:, j])) / m for j in 1:d]
+    # Marginal Model Plots: E_{X_{-j}}[y_r(x_j, X_{-j})] & SD across uniform draws from A
+    M_draw = min(N, 96)
+    marg_xs = Vector{Vector{Float64}}(undef, d)
+    marg_means = [Vector{Vector{Float64}}(undef, d) for _ in 1:m]
+    marg_sds = [Vector{Vector{Float64}}(undef, d) for _ in 1:m]
+    sums_m = Vector{Float64}(undef, m)
+    sq_m = Vector{Float64}(undef, m)
+    @inbounds for j in 1:d
+        f = factors[j]
+        grid_vals = f.continuous ? collect(range(f.low, f.high; length = 25)) : collect(1.0:length(f.levels))
+        marg_xs[j] = grid_vals
+        ng = length(grid_vals)
+        m_arr = [Vector{Float64}(undef, ng) for _ in 1:m]
+        s_arr = [Vector{Float64}(undef, ng) for _ in 1:m]
+        for g in 1:ng
+            fill!(sums_m, 0.0)
+            fill!(sq_m, 0.0)
+            gv = grid_vals[g]
+            for i in 1:M_draw
+                for k in 1:d
+                    x[k] = (k == j) ? gv : A[i, k]
+                end
+                for r in 1:m
+                    v = _eval_compiled(formulas[r], x, stack)
+                    if isfinite(v)
+                        sums_m[r] += v
+                        sq_m[r] += v * v
+                    end
+                end
+            end
+            invM = 1.0 / M_draw
+            for r in 1:m
+                mu = sums_m[r] * invM
+                m_arr[r][g] = mu
+                s_arr[r][g] = sqrt(max(sq_m[r] * invM - mu * mu, 0.0))
+            end
+        end
+        for r in 1:m
+            marg_means[r][j] = m_arr[r]
+            marg_sds[r][j] = s_arr[r]
+        end
+    end
     return Dict{String,Any}(
         "factors" => String[String(f.name) for f in factors],
         "responses" => copy(ys),
@@ -1917,12 +2273,18 @@ function _fp_variable_importance_compiled(cset::_CompiledFormulaSet, factors, ys
         "overall_total" => overall_total,
         "main" => [vec(main_mat[r, :]) for r in 1:m],
         "total" => [vec(total_mat[r, :]) for r in 1:m],
+        "marginal" => Dict{String,Any}(
+            "xs" => marg_xs,
+            "means" => marg_means,
+            "sds" => marg_sds,
+        ),
     )
 end
 
 function _fp_variable_importance(factors, ys::Vector{String}, asts::Vector{Any};
                                  n_samples::Integer = 2048, seed::Integer = 20261216,
-                                 compiled::Union{Nothing,_CompiledFormulaSet} = nothing)
+                                 compiled::Union{Nothing,_CompiledFormulaSet} = nothing,
+                                 marginal_factors::AbstractSet{Symbol} = Set{Symbol}())
     d = length(factors)
     m = length(ys)
     N = max(256, Int(n_samples))
@@ -1936,7 +2298,7 @@ function _fp_variable_importance(factors, ys::Vector{String}, asts::Vector{Any};
             "total" => Vector{Float64}[],
         )
     end
-    cset = compiled === nothing ? _try_compile_formula_set(factors, asts) : compiled
+    cset = compiled === nothing ? _try_compile_formula_set(factors, asts; marginal_factors = marginal_factors) : compiled
     if cset !== nothing
         return _fp_variable_importance_compiled(cset, factors, ys, N, Int(seed))
     end
@@ -1960,7 +2322,7 @@ function _fp_variable_importance(factors, ys::Vector{String}, asts::Vector{Any};
             end
         end
     end
-    ectx = _make_formula_eval_ctx(factors)
+    ectx = _make_formula_eval_ctx(factors; marginal_factors = marginal_factors)
     fnames = Symbol[f.name for f in factors]
     sdict = Dict{Symbol,Any}()
     buf = Vector{Float64}(undef, m)
@@ -2015,9 +2377,10 @@ end
 function _fp_optimize(factors, asts::Vector{Any}, limits, start::Dict{Symbol,Any}, cons;
                       trips::Int = 20, max_iter::Int = 250, tol::Float64 = 1e-5,
                       use_equalities::Bool = true,
-                      compiled::Union{Nothing,_CompiledFormulaSet} = nothing)
-    cset = compiled === nothing ? _try_compile_formula_set(factors, asts) : compiled
-    ectx = cset === nothing ? _make_formula_eval_ctx(factors) : nothing
+                      compiled::Union{Nothing,_CompiledFormulaSet} = nothing,
+                      marginal_factors::AbstractSet{Symbol} = Set{Symbol}())
+    cset = compiled === nothing ? _try_compile_formula_set(factors, asts; marginal_factors = marginal_factors) : compiled
+    ectx = cset === nothing ? _make_formula_eval_ctx(factors; marginal_factors = marginal_factors) : nothing
     @inline function eval_settings!(s::Dict{Symbol,Any}, out::Vector{Float64})
         if cset !== nothing
             _fp_eval_compiled!(cset, s, out)
@@ -2093,7 +2456,7 @@ function _fp_optimize(factors, asts::Vector{Any}, limits, start::Dict{Symbol,Any
             lim = limits[i]
             ds[i] = isfinite(preds[i]) ? QFStats.desirability(preds[i], lim.goal;
                 lower = lim.lower, middle = lim.middle, upper = lim.upper,
-                low_d = lim.low_d, mid_d = lim.mid_d, high_d = lim.high_d) : 0.0
+                low_d = lim.low_d, mid_d = lim.mid_d, high_d = lim.high_d, smooth = true) : 0.0
         end
         ov = QFStats.overall_desirability(ds, imps)
         return -(isfinite(ov) ? ov : 0.0) + pen
@@ -2104,7 +2467,7 @@ function _fp_optimize(factors, asts::Vector{Any}, limits, start::Dict{Symbol,Any
     best_preds = copy(preds)
     best_ds = Float64[isfinite(preds[i]) ? QFStats.desirability(preds[i], limits[i].goal;
         lower = limits[i].lower, middle = limits[i].middle, upper = limits[i].upper,
-        low_d = limits[i].low_d, mid_d = limits[i].mid_d, high_d = limits[i].high_d) : 0.0 for i in 1:m]
+        low_d = limits[i].low_d, mid_d = limits[i].mid_d, high_d = limits[i].high_d, smooth = true) : 0.0 for i in 1:m]
     best_ov = QFStats.overall_desirability(best_ds, imps)
 
     nfree = length(free_reps)
@@ -2134,7 +2497,7 @@ function _fp_optimize(factors, asts::Vector{Any}, limits, start::Dict{Symbol,Any
         for i in 1:m
             best_ds[i] = isfinite(best_preds[i]) ? QFStats.desirability(best_preds[i], limits[i].goal;
                 lower = limits[i].lower, middle = limits[i].middle, upper = limits[i].upper,
-                low_d = limits[i].low_d, mid_d = limits[i].mid_d, high_d = limits[i].high_d) : 0.0
+                low_d = limits[i].low_d, mid_d = limits[i].mid_d, high_d = limits[i].high_d, smooth = true) : 0.0
         end
         best_ov = QFStats.overall_desirability(best_ds, imps)
     end
@@ -2155,7 +2518,11 @@ function _build_formula_profile_payload(table::DataTable, factors, ys::Vector{St
                                         x_range::Union{Nothing,Tuple{Float64,Float64}} = nothing,
                                         y_range::Union{Nothing,Tuple{Float64,Float64}} = nothing,
                                         include_importance::Bool = false,
-                                        compiled::Union{Nothing,_CompiledFormulaSet} = nothing)
+                                        compiled::Union{Nothing,_CompiledFormulaSet} = nothing,
+                                        marginal_factors::AbstractSet{Symbol} = Set{Symbol}(),
+                                        factor_show::Dict{Symbol,Bool} = Dict{Symbol,Bool}(),
+                                        factor_lock::Dict{Symbol,Bool} = Dict{Symbol,Bool}(),
+                                        use_se_formula::Bool = true)
     for f in factors
         if !haskey(cur, f.name)
             cur[f.name] = f.continuous ? f.mean : f.levels[1]
@@ -2174,10 +2541,14 @@ function _build_formula_profile_payload(table::DataTable, factors, ys::Vector{St
             "high" => f.continuous ? f.high : 0.0,
             "current" => f.continuous ? Float64(cur[f.name]) : string(cur[f.name]),
             "levels" => f.levels,
+            "show" => get(factor_show, f.name, true),
+            "locked" => get(factor_lock, f.name, false),
         ) for f in factors
     ]
-    cset = compiled === nothing ? _try_compile_formula_set(factors, asts) : compiled
-    ectx = cset === nothing ? _make_formula_eval_ctx(factors) : nothing
+    cset = compiled === nothing ? _try_compile_formula_set(factors, asts; marginal_factors = marginal_factors) : compiled
+    ectx = cset === nothing ? _make_formula_eval_ctx(factors; marginal_factors = marginal_factors) : nothing
+    se_set = (use_se_formula && cset !== nothing) ? _fp_compile_se_set(table, ys, factors, marginal_factors) :
+             Union{Nothing,_CompiledSEFormula}[nothing for _ in ys]
     @inline function eval_settings!(s::Dict{Symbol,Any}, out::Vector{Float64})
         if cset !== nothing
             _fp_eval_compiled!(cset, s, out)
@@ -2193,9 +2564,16 @@ function _build_formula_profile_payload(table::DataTable, factors, ys::Vector{St
     ds = Float64[]
     for (i, yname) in enumerate(ys)
         pred = isfinite(preds[i]) ? preds[i] : 0.0
+        se_val = 0.0
+        ci_half = 0.0
+        if cset !== nothing && se_set[i] !== nothing
+            se_val, ci_half = _eval_compiled_se(se_set[i], cset.x)
+            isfinite(se_val) || (se_val = 0.0)
+            isfinite(ci_half) || (ci_half = 0.0)
+        end
         lim = limits[i]
         dval = QFStats.desirability(pred, lim.goal; lower = lim.lower, middle = lim.middle, upper = lim.upper,
-                                    low_d = lim.low_d, mid_d = lim.mid_d, high_d = lim.high_d)
+                                    low_d = lim.low_d, mid_d = lim.mid_d, high_d = lim.high_d, smooth = true)
         push!(ds, dval)
         col = column(table, yname)
         uprop = get_property(col, Units)
@@ -2204,9 +2582,9 @@ function _build_formula_profile_payload(table::DataTable, factors, ys::Vector{St
             "name" => yname,
             "units" => units,
             "current_y" => pred,
-            "se" => 0.0,
-            "ci_low" => pred,
-            "ci_high" => pred,
+            "se" => se_val,
+            "ci_low" => pred - ci_half,
+            "ci_high" => pred + ci_half,
             "goal" => String(lim.goal),
             "lower" => lim.lower,
             "middle" => lim.middle,
@@ -2235,6 +2613,8 @@ function _build_formula_profile_payload(table::DataTable, factors, ys::Vector{St
             (isfinite(rlo) && isfinite(rhi) && rhi > rlo) || ((rlo, rhi) = (f.low, f.high))
             xs = collect(range(rlo, rhi; length = 21))
             y_mats = [Vector{Float64}(undef, 21) for _ in 1:m]
+            lo_mats = [Vector{Float64}(undef, 21) for _ in 1:m]
+            hi_mats = [Vector{Float64}(undef, 21) for _ in 1:m]
             for (k, xv) in enumerate(xs)
                 if cset !== nothing
                     cset.x[fi] = xv
@@ -2244,15 +2624,27 @@ function _build_formula_profile_payload(table::DataTable, factors, ys::Vector{St
                     _fp_eval_all!(ectx, asts, trial, buf)
                 end
                 for r in 1:m
-                    y_mats[r][k] = isfinite(buf[r]) ? buf[r] : 0.0
+                    yv = isfinite(buf[r]) ? buf[r] : 0.0
+                    y_mats[r][k] = yv
+                    if cset !== nothing && se_set[r] !== nothing
+                        _, hw = _eval_compiled_se(se_set[r], cset.x)
+                        isfinite(hw) || (hw = 0.0)
+                        lo_mats[r][k] = yv - hw
+                        hi_mats[r][k] = yv + hw
+                    else
+                        lo_mats[r][k] = yv
+                        hi_mats[r][k] = yv
+                    end
                 end
             end
             for r in 1:m
-                push!(curves[r], Dict{String,Any}("xs" => xs, "ys" => y_mats[r], "ci_low" => y_mats[r], "ci_high" => y_mats[r]))
+                push!(curves[r], Dict{String,Any}("xs" => xs, "ys" => y_mats[r], "ci_low" => lo_mats[r], "ci_high" => hi_mats[r]))
             end
         else
             xs = collect(1.0:length(f.levels))
             y_mats = [Float64[] for _ in 1:m]
+            lo_mats = [Float64[] for _ in 1:m]
+            hi_mats = [Float64[] for _ in 1:m]
             for (li, lv) in enumerate(f.levels)
                 if cset !== nothing
                     cset.x[fi] = Float64(li)
@@ -2262,11 +2654,21 @@ function _build_formula_profile_payload(table::DataTable, factors, ys::Vector{St
                     _fp_eval_all!(ectx, asts, trial, buf)
                 end
                 for r in 1:m
-                    push!(y_mats[r], isfinite(buf[r]) ? buf[r] : 0.0)
+                    yv = isfinite(buf[r]) ? buf[r] : 0.0
+                    push!(y_mats[r], yv)
+                    if cset !== nothing && se_set[r] !== nothing
+                        _, hw = _eval_compiled_se(se_set[r], cset.x)
+                        isfinite(hw) || (hw = 0.0)
+                        push!(lo_mats[r], yv - hw)
+                        push!(hi_mats[r], yv + hw)
+                    else
+                        push!(lo_mats[r], yv)
+                        push!(hi_mats[r], yv)
+                    end
                 end
             end
             for r in 1:m
-                push!(curves[r], Dict{String,Any}("xs" => xs, "ys" => y_mats[r], "ci_low" => y_mats[r], "ci_high" => y_mats[r]))
+                push!(curves[r], Dict{String,Any}("xs" => xs, "ys" => y_mats[r], "ci_low" => lo_mats[r], "ci_high" => hi_mats[r]))
             end
         end
         trial[f.name] = orig_val
@@ -2338,7 +2740,8 @@ function _build_formula_profile_payload(table::DataTable, factors, ys::Vector{St
         "contour" => contour_payload,
     )
     if include_importance
-        out["variable_importance"] = _fp_variable_importance(factors, ys, asts; compiled = cset)
+        out["variable_importance"] = _fp_variable_importance(factors, ys, asts;
+            compiled = cset, marginal_factors = marginal_factors)
     end
     return out
 end
@@ -2350,6 +2753,10 @@ function _desktop_formula_profiler_op(request, operation::String, table::DataTab
     asts = Any[asts_map[y] for y in ys]
     saved_limits = inp[:limits]
     script_ranges = inp[:factor_ranges]
+    marginal_factors = get(inp, :marginal_factors, Set{Symbol}())
+    factor_show = get(inp, :factor_show, Dict{Symbol,Bool}())
+    factor_lock = get(inp, :factor_lock, Dict{Symbol,Bool}())
+    use_se_formula = get(inp, :use_se_formula, true)
     factors = _fp_factor_specs(table, String.(inp[:factors]), script_ranges)
 
     raw_limits = get(request, "response_limits", nothing)
@@ -2412,9 +2819,11 @@ function _desktop_formula_profiler_op(request, operation::String, table::DataTab
         tol = _doe_number(request, "tol"; default = 1e-5)
         if operation == "fit_model_compare_opt"
             opt_free = _fp_optimize(factors, asts, limits, cur, cons;
-                trips = trips, max_iter = max_iter, tol = tol, use_equalities = false)
+                trips = trips, max_iter = max_iter, tol = tol, use_equalities = false,
+                marginal_factors = marginal_factors)
             opt_const = _fp_optimize(factors, asts, limits, cur, cons;
-                trips = trips, max_iter = max_iter, tol = tol, use_equalities = true)
+                trips = trips, max_iter = max_iter, tol = tol, use_equalities = true,
+                marginal_factors = marginal_factors)
             fac_rows = Dict{String,Any}[
                 Dict{String,Any}(
                     "name" => String(f.name),
@@ -2446,11 +2855,13 @@ function _desktop_formula_profiler_op(request, operation::String, table::DataTab
             )
         end
         opt = _fp_optimize(factors, asts, limits, cur, cons;
-            trips = trips, max_iter = max_iter, tol = tol, use_equalities = true)
+            trips = trips, max_iter = max_iter, tol = tol, use_equalities = true,
+            marginal_factors = marginal_factors)
         include_imp = _desktop_boolean(request, "include_importance"; default = false)
         return _build_formula_profile_payload(table, factors, ys, asts, copy(opt.settings), limits, xf, yf;
             feasible = opt.feasible, factor_ranges = factor_ranges, x_range = x_range, y_range = y_range,
-            include_importance = include_imp)
+            include_importance = include_imp, marginal_factors = marginal_factors,
+            factor_show = factor_show, factor_lock = factor_lock, use_se_formula = use_se_formula)
     else
         include_imp = _desktop_boolean(request, "include_importance"; default = false)
         is_default_req = (raw_cur === nothing || (raw_cur isa AbstractDict && isempty(raw_cur))) &&
@@ -2462,13 +2873,15 @@ function _desktop_formula_profiler_op(request, operation::String, table::DataTab
             cached !== nothing && return cached
             payload = _build_formula_profile_payload(table, factors, ys, asts, cur, limits, xf, yf;
                 factor_ranges = factor_ranges, x_range = x_range, y_range = y_range,
-                include_importance = include_imp)
+                include_importance = include_imp, marginal_factors = marginal_factors,
+                factor_show = factor_show, factor_lock = factor_lock, use_se_formula = use_se_formula)
             length(_DESKTOP_PROFILER_CACHE) >= 24 && empty!(_DESKTOP_PROFILER_CACHE)
             _DESKTOP_PROFILER_CACHE[ckey] = payload
             return payload
         end
         return _build_formula_profile_payload(table, factors, ys, asts, cur, limits, xf, yf;
             factor_ranges = factor_ranges, x_range = x_range, y_range = y_range,
-            include_importance = include_imp)
+            include_importance = include_imp, marginal_factors = marginal_factors,
+            factor_show = factor_show, factor_lock = factor_lock, use_se_formula = use_se_formula)
     end
 end

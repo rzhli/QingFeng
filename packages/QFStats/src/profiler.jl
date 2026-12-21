@@ -98,32 +98,107 @@ function predict_at(fit::FitModelResult, settings::AbstractDict;
     return (pred, sqrt(max(se2, 0.0)))
 end
 
+function _default_desirability_points(goal::Symbol)
+    if goal === :minimize
+        return (0.9819, 0.5, 0.0183)
+    elseif goal === :match_target
+        return (0.0183, 0.9819, 0.0183)
+    else
+        return (0.0183, 0.5, 0.9819)
+    end
+end
+
+@inline function _hermite_cubic(t::Float64, y0::Float64, y1::Float64, m0::Float64, m1::Float64, h::Float64)
+    t2 = t * t
+    t3 = t2 * t
+    return (2.0 * t3 - 3.0 * t2 + 1.0) * y0 +
+           (t3 - 2.0 * t2 + t) * h * m0 +
+           (-2.0 * t3 + 3.0 * t2) * y1 +
+           (t3 - t2) * h * m1
+end
+
 """
-    desirability(value, goal; lower, middle = (lower + upper) / 2, upper, low_d = 0.0183, mid_d = 0.5,
-                 high_d = 0.9819) -> Float64
+    desirability(value, goal; lower, middle = (lower + upper) / 2, upper,
+                 low_d = nothing, mid_d = nothing, high_d = nothing,
+                 smooth = false) -> Float64
 
 The desirability of a response value under the Response Limits goal (`:maximize`, `:minimize`,
-`:match_target`, `:none`): piecewise linear through (Lower, Middle, Upper) with the default
-desirabilities 0.0183 / 0.5 / 0.9819 (Maximize), reversed (Minimize) or 0.0183 / 0.9819 / 0.0183
-(Match Target); constant 1 for `:none`.
+`:match_target`, `:none`). Control point desirabilities `(low_d, mid_d, high_d)` correspond to
+`(lower, middle, upper)` directly; omitted values take goal-appropriate defaults
+(`0.0183 / 0.5 / 0.9819` for `:maximize`, `0.9819 / 0.5 / 0.0183` for `:minimize`,
+`0.0183 / 0.9819 / 0.0183` for `:match_target`). When `smooth = true`, uses monotone cubic
+Hermite interpolation with exponential tails for `:maximize`/`:minimize` and a Gaussian bell
+curve for `:match_target`.
 """
 function desirability(v::Real, goal::Symbol; lower::Real, upper::Real, middle::Real = (lower + upper) / 2,
-                      low_d::Real = 0.0183, mid_d::Real = 0.5, high_d::Real = 0.9819)
+                      low_d::Union{Nothing,Real} = nothing, mid_d::Union{Nothing,Real} = nothing,
+                      high_d::Union{Nothing,Real} = nothing, smooth::Bool = false)
     goal === :none && return 1.0
     goal in (:maximize, :minimize, :match_target) ||
         throw(ArgumentError("goal must be :maximize, :minimize, :match_target or :none."))
     lower < upper || throw(ArgumentError("lower must be below upper."))
     isfinite(v) || return NaN
-    xs = (Float64(lower), Float64(middle), Float64(upper))
-    ds = goal === :maximize ? (Float64(low_d), Float64(mid_d), Float64(high_d)) :
-         goal === :minimize ? (Float64(high_d), Float64(mid_d), Float64(low_d)) :
-         (Float64(low_d), Float64(high_d), Float64(low_d))
-    v <= xs[1] && return ds[1]
-    v >= xs[3] && return ds[3]
-    if v <= xs[2]
-        return xs[2] > xs[1] ? ds[1] + (ds[2] - ds[1]) * (v - xs[1]) / (xs[2] - xs[1]) : ds[2]
+    def1, def2, def3 = _default_desirability_points(goal)
+    d1 = clamp(low_d === nothing ? def1 : Float64(low_d), 0.0, 1.0)
+    d2 = clamp(mid_d === nothing ? def2 : Float64(mid_d), 0.0, 1.0)
+    d3 = clamp(high_d === nothing ? def3 : Float64(high_d), 0.0, 1.0)
+    # Guard against callers passing maximize-ordered (low_d < high_d) defaults for :minimize
+    if goal === :minimize && d1 < d3
+        d1, d3 = d3, d1
+    elseif goal === :maximize && d1 > d3
+        d1, d3 = d3, d1
     end
-    return xs[3] > xs[2] ? ds[2] + (ds[3] - ds[2]) * (v - xs[2]) / (xs[3] - xs[2]) : ds[3]
+    x1, x2, x3 = Float64(lower), clamp(Float64(middle), Float64(lower), Float64(upper)), Float64(upper)
+    fv = Float64(v)
+    if smooth
+        if goal === :match_target
+            peak = max(d2, 1e-12)
+            if fv <= x2
+                span = max(x2 - x1, 1e-12)
+                t = (x2 - fv) / span
+                base = clamp(max(d1, 1e-12) / peak, 1e-12, 1.0)
+                return clamp(peak * (base^(t * t)), 0.0, 1.0)
+            else
+                span = max(x3 - x2, 1e-12)
+                t = (fv - x2) / span
+                base = clamp(max(d3, 1e-12) / peak, 1e-12, 1.0)
+                return clamp(peak * (base^(t * t)), 0.0, 1.0)
+            end
+        else
+            h1 = max(x2 - x1, 1e-12)
+            h2 = max(x3 - x2, 1e-12)
+            s1 = (d2 - d1) / h1
+            s2 = (d3 - d2) / h2
+            m2 = (s1 * s2 > 0.0) ? (2.0 * s1 * s2 / (s1 + s2)) : 0.0
+            if fv <= x1
+                if goal === :maximize
+                    rate = max(s1, 0.0) / max(d1, 1e-6)
+                    return clamp(d1 * exp(clamp(rate * (fv - x1), -40.0, 0.0)), 0.0, 1.0)
+                else
+                    rate = max(-s1, 0.0) / max(1.0 - d1, 1e-6)
+                    return clamp(1.0 - (1.0 - d1) * exp(clamp(rate * (fv - x1), -40.0, 0.0)), 0.0, 1.0)
+                end
+            elseif fv >= x3
+                if goal === :maximize
+                    rate = max(s2, 0.0) / max(1.0 - d3, 1e-6)
+                    return clamp(1.0 - (1.0 - d3) * exp(clamp(-rate * (fv - x3), -40.0, 0.0)), 0.0, 1.0)
+                else
+                    rate = max(-s2, 0.0) / max(d3, 1e-6)
+                    return clamp(d3 * exp(clamp(-rate * (fv - x3), -40.0, 0.0)), 0.0, 1.0)
+                end
+            elseif fv <= x2
+                return clamp(_hermite_cubic((fv - x1) / h1, d1, d2, s1, m2, h1), 0.0, 1.0)
+            else
+                return clamp(_hermite_cubic((fv - x2) / h2, d2, d3, m2, s2, h2), 0.0, 1.0)
+            end
+        end
+    end
+    fv <= x1 && return d1
+    fv >= x3 && return d3
+    if fv <= x2
+        return x2 > x1 ? d1 + (d2 - d1) * (fv - x1) / (x2 - x1) : d2
+    end
+    return x3 > x2 ? d2 + (d3 - d2) * (fv - x2) / (x3 - x2) : d3
 end
 
 """
@@ -144,12 +219,20 @@ end
 
 One response's limits for the desirability functions (the Response Limits property).
 """
-response_limits(goal::Symbol; lower::Real, upper::Real, middle::Real = (lower + upper) / 2, importance::Real = 1,
-                low_d::Real = 0.0183, mid_d::Real = 0.5, high_d::Real = 0.9819) =
-    (goal = goal, lower = Float64(lower), middle = Float64(middle), upper = Float64(upper),
-     importance = Float64(importance), low_d = Float64(low_d), mid_d = Float64(mid_d), high_d = Float64(high_d))
+function response_limits(goal::Symbol; lower::Real, upper::Real, middle::Real = (lower + upper) / 2,
+                         importance::Real = 1,
+                         low_d::Union{Nothing,Real} = nothing,
+                         mid_d::Union{Nothing,Real} = nothing,
+                         high_d::Union{Nothing,Real} = nothing)
+    def1, def2, def3 = _default_desirability_points(goal)
+    return (goal = goal, lower = Float64(lower), middle = Float64(middle), upper = Float64(upper),
+            importance = Float64(importance),
+            low_d = low_d === nothing ? def1 : Float64(low_d),
+            mid_d = mid_d === nothing ? def2 : Float64(mid_d),
+            high_d = high_d === nothing ? def3 : Float64(high_d))
+end
 
-_lim_d(lim, key::Symbol, default::Float64) = hasproperty(lim, key) ? Float64(getproperty(lim, key)) : default
+_lim_d(lim, key::Symbol) = hasproperty(lim, key) ? getproperty(lim, key) : nothing
 
 function _profile_union(fits; dt::Union{Nothing,DataTable} = nothing)
     out = NamedTuple{(:name, :continuous, :low, :high, :mean, :levels),
@@ -349,9 +432,9 @@ function maximize_desirability(fits::AbstractVector{FitModelResult}, limits::Abs
         for (fit, lim) in zip(fits, limits)
             pred, _ = predict_at(fit, settings; dt = dt)
             dval = desirability(pred, lim.goal; lower = lim.lower, middle = lim.middle, upper = lim.upper,
-                                low_d = _lim_d(lim, :low_d, 0.0183),
-                                mid_d = _lim_d(lim, :mid_d, 0.5),
-                                high_d = _lim_d(lim, :high_d, 0.9819))
+                                low_d = _lim_d(lim, :low_d),
+                                mid_d = _lim_d(lim, :mid_d),
+                                high_d = _lim_d(lim, :high_d))
             (!isfinite(dval) && lim.importance > 0) && return -1e6
             push!(ds, dval)
         end
@@ -475,9 +558,9 @@ function maximize_desirability(fits::AbstractVector{FitModelResult}, limits::Abs
     preds = Float64[predict_at(fit, best_cur; dt = dt)[1] for fit in fits]
     ds = Float64[desirability(preds[i], limits[i].goal; lower = limits[i].lower, middle = limits[i].middle,
                               upper = limits[i].upper,
-                              low_d = _lim_d(limits[i], :low_d, 0.0183),
-                              mid_d = _lim_d(limits[i], :mid_d, 0.5),
-                              high_d = _lim_d(limits[i], :high_d, 0.9819)) for i in eachindex(fits)]
+                              low_d = _lim_d(limits[i], :low_d),
+                              mid_d = _lim_d(limits[i], :mid_d),
+                              high_d = _lim_d(limits[i], :high_d)) for i in eachindex(fits)]
     overall = overall_desirability(ds, Float64[lim.importance for lim in limits])
     return (settings = best_cur, predicted = preds, desirabilities = ds, overall = overall,
             feasible = feasible(best_cur), equal_groups = merged_groups)
