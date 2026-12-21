@@ -10,6 +10,7 @@ module QFData
 
 using Arrow
 using CSV
+using CodecZlib
 using DataFrames
 using JSON
 using Printf

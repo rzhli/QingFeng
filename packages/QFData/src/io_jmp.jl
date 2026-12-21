@@ -5,7 +5,7 @@
 
 const _JMP_COMPATIBILITY_SHA256 =
     "50b4c9cd44c87b68316a6b3ca2d8afc1c3fe36973484b504ebdb8aa42d9dd9ef"
-const _JMP_NUMERIC_HEADER = hex2bytes("01000c6363080000000000")
+const _JMP_COMPRESSED_MAGIC = UInt8[0xef, 0xbe, 0xfe, 0xca]
 
 mutable struct _JMPReader
     bytes::Vector{UInt8}
@@ -98,43 +98,178 @@ function _jmp_script(source::String)
     return TableScript(String(m[1]), String(m[2]))
 end
 
+function _jmp_var_string(r::_JMPReader)
+    n = _jmp_uint(r, 1)
+    if n == 0xff
+        n = _jmp_uint(r, 4)
+    end
+    return _jmp_text(_jmp_take(r, n))
+end
+
 function _jmp_scripts(bytes, blocks)
     scripts = TableScript[]
     originals = Dict{String,Any}[]
+    table_vars = Dict{String,Any}()
     for rec in blocks
         rec.tag == 3 || continue
         r = _jmp_record(bytes, rec)
         count = _jmp_uint(r, 2)
-        count <= div(r.stop - r.pos, 5) || _jmp_error("invalid script count.")
+        count <= div(r.stop - r.pos, 3) || _jmp_error("invalid script count.")
         for _ in 1:count
-            _jmp_uint(r, 1) == 3 || _jmp_error("table variables use an unsupported encoding.")
-            n = _jmp_uint(r, 4)
-            offset = r.pos - 1
-            source = _jmp_text(_jmp_take(r, n))
-            push!(scripts, _jmp_script(source))
-            push!(originals, Dict("offset" => offset, "length" => n, "source" => source))
+            entry_type = _jmp_uint(r, 1)
+            if entry_type == 3
+                n = _jmp_uint(r, 4)
+                offset = r.pos - 1
+                source = _jmp_text(_jmp_take(r, n))
+                push!(scripts, _jmp_script(source))
+                push!(originals, Dict("offset" => offset, "length" => n, "source" => source))
+            elseif entry_type == 2
+                k = _jmp_var_string(r)
+                v = _jmp_var_string(r)
+                table_vars[k] = v
+            elseif entry_type == 1
+                k = _jmp_var_string(r)
+                raw = zero(UInt64)
+                for (j, byte) in enumerate(_jmp_take(r, 8))
+                    raw |= UInt64(byte) << (8 * (j - 1))
+                end
+                v = reinterpret(Float64, raw)
+                table_vars[k] = isnan(v) ? missing : v
+            else
+                _jmp_error("table variables use an unsupported encoding ($entry_type).")
+            end
         end
         _jmp_end(r)
     end
-    return scripts, originals
+    return scripts, originals, table_vars
 end
 
-function _jmp_column(bytes, start, stop, rows)
+function _jmp_decode_numeric_payload(r::_JMPReader, width::Int, rows::Int, name::String)
+    r.stop - r.pos == rows * width || _jmp_error("numeric payload size mismatch for $(repr(name)).")
+    data = Vector{Union{Missing,Float64}}(undef, rows)
+    if width == 8
+        for i in 1:rows
+            raw = zero(UInt64)
+            for (j, byte) in enumerate(_jmp_take(r, 8))
+                raw |= UInt64(byte) << (8 * (j - 1))
+            end
+            value = reinterpret(Float64, raw)
+            data[i] = isnan(value) ? missing : value
+        end
+    elseif width == 1
+        for i in 1:rows
+            raw = reinterpret(Int8, first(_jmp_take(r, 1)))
+            data[i] = raw == typemin(Int8) ? missing : Float64(raw)
+        end
+    elseif width == 2
+        for i in 1:rows
+            raw = UInt16(0)
+            for (j, byte) in enumerate(_jmp_take(r, 2))
+                raw |= UInt16(byte) << (8 * (j - 1))
+            end
+            sval = reinterpret(Int16, raw)
+            data[i] = sval == typemin(Int16) ? missing : Float64(sval)
+        end
+    elseif width == 4
+        for i in 1:rows
+            raw = UInt32(0)
+            for (j, byte) in enumerate(_jmp_take(r, 4))
+                raw |= UInt32(byte) << (8 * (j - 1))
+            end
+            sval = reinterpret(Int32, raw)
+            data[i] = sval == typemin(Int32) ? missing : Float64(sval)
+        end
+    else
+        _jmp_error("unsupported numeric width $width for column $(repr(name)).")
+    end
+    return data
+end
+
+function _jmp_decode_text_payload(r::_JMPReader, width::Int, rows::Int)
+    if width > 0
+        width <= div(r.stop - r.pos, max(rows, 1)) || _jmp_error("text width exceeds payload.")
+        r.stop - r.pos == rows * width || _jmp_error("fixed text payload size mismatch.")
+        data = Vector{String}(undef, rows)
+        for i in 1:rows
+            raw = _jmp_take(r, width)
+            z = findfirst(iszero, raw)
+            if z !== nothing
+                all(iszero, @view raw[z:end]) || _jmp_error("nonzero text padding.")
+                raw = @view raw[1:z-1]
+            end
+            data[i] = _jmp_text(raw)
+        end
+        return data
+    else
+        payload_len = _jmp_uint(r, 8)
+        payload_len == r.stop - r.pos || _jmp_error("variable text payload size mismatch.")
+        len_width = _jmp_uint(r, 1)
+        len_width in (1, 2, 4) || _jmp_error("only 1/2/4-byte text lengths are supported.")
+        maximum_length = _jmp_uint(r, 4)
+        lengths = Vector{Int}(undef, rows)
+        total = 0
+        for i in 1:rows
+            n = _jmp_uint(r, len_width)
+            n <= maximum_length || _jmp_error("text length exceeds its maximum.")
+            lengths[i] = n
+            total += n
+        end
+        total == r.stop - r.pos || _jmp_error("variable text lengths do not cover the payload.")
+        return String[_jmp_text(_jmp_take(r, n)) for n in lengths]
+    end
+end
+
+function _jmp_decompress_payload(r::_JMPReader, max_uncompressed::Int, name::String)
+    r.stop - r.pos >= 24 || _jmp_error("truncated compressed payload for $(repr(name)).")
+    inner_kind = _jmp_uint(r, 1)
+    comp_type = _jmp_uint(r, 1)
+    _jmp_take(r, 2) # reserved
+    _jmp_take(r, 4) == _JMP_COMPRESSED_MAGIC ||
+        _jmp_error("unrecognized compressed block header for $(repr(name)).")
+    comp_len = _jmp_uint(r, 8)
+    uncomp_len = _jmp_uint(r, 8)
+    comp_len == r.stop - r.pos || _jmp_error("compressed payload size mismatch for $(repr(name)).")
+    0 <= uncomp_len <= max_uncompressed || _jmp_error("decompressed payload exceeds size limit for $(repr(name)).")
+    comp_type == 1 || _jmp_error("unsupported compression algorithm $comp_type for $(repr(name)).")
+    compressed = Vector{UInt8}(_jmp_take(r, comp_len))
+    decompressed = try
+        CodecZlib.transcode(CodecZlib.GzipDecompressor, compressed)
+    catch
+        _jmp_error("failed to decompress payload for $(repr(name)).")
+    end
+    length(decompressed) == uncomp_len ||
+        _jmp_error("decompressed payload length mismatch for $(repr(name)).")
+    return inner_kind, _JMPReader(decompressed, 1, length(decompressed) + 1)
+end
+
+function _jmp_column(bytes, start, stop, rows; max_bytes::Int = 134217728)
     r = _JMPReader(bytes, start + 1, stop + 1)
     name = _jmp_text(_jmp_take(r, _jmp_uint(r, 2)))
     isempty(name) && _jmp_error("empty column name.")
     header_start = r.pos
     kind = _jmp_uint(r, 1)
-    if kind == 1
-        r.pos = header_start
-        _jmp_take(r, 11) == _JMP_NUMERIC_HEADER ||
-            _jmp_error("unsupported numeric storage for column $(repr(name)).")
-        width = 8
-    elseif kind == 2
+    compressed = false
+    is_numeric = false
+    if kind in (1, 10)
+        compressed = (kind == 10)
+        is_numeric = true
+        _jmp_take(r, 4) # format / display width / decimal metadata
+        width = _jmp_uint(r, 4)
+        width in (1, 2, 4, 8) || _jmp_error("unsupported numeric storage for column $(repr(name)).")
+        _jmp_take(r, 2) # flags
+    elseif kind in (255, 254, 252)
+        is_numeric = true
+        _jmp_take(r, 3) # compact integer display metadata
+        width = _jmp_uint(r, 4)
+        expected_w = kind == 255 ? 1 : (kind == 254 ? 2 : 4)
+        width == expected_w || _jmp_error("unsupported compact numeric storage for column $(repr(name)).")
+        _jmp_take(r, 2) # flags
+    elseif kind in (2, 9)
+        compressed = (kind == 9)
         _jmp_take(r, 3) == UInt8[2, 0, 0] ||
             _jmp_error("unsupported text storage for column $(repr(name)).")
         width = _jmp_uint(r, 4)
-        _jmp_uint(r, 2) == 0 || _jmp_error("unsupported text flags.")
+        _jmp_take(r, 2) # flags
     else
         _jmp_error("column $(repr(name)) has unsupported storage type $kind.")
     end
@@ -144,51 +279,41 @@ function _jmp_column(bytes, start, stop, rows)
     expressions = _jmp_expressions(bytes, properties)
     # Keep JSL formulas in metadata, not as live Formula properties: an edit to
     # another column must not trigger unsupported or unrequested JSL evaluation.
-    model = kind == 1 ? :Continuous : :Nominal
+    model = is_numeric ? :Continuous : :Nominal
     for rec in attributes
         rec.tag == 23 || continue
         ar = _jmp_record(bytes, rec)
         code = _jmp_uint(ar, 2)
         _jmp_end(ar)
-        code in (0, 2) || _jmp_error("unsupported modeling type $code.")
-        model = code == 0 ? :Continuous : :Nominal
+        if code == 0
+            model = :Continuous
+        elseif code == 1
+            model = :Ordinal
+        elseif code == 2
+            model = :Nominal
+        else
+            model = is_numeric ? :Continuous : :Nominal
+        end
     end
     data_offset = r.pos - 1
-    if kind == 1
-        r.stop - r.pos == rows * 8 || _jmp_error("numeric payload size mismatch for $(repr(name)).")
-        data = Vector{Union{Missing,Float64}}(undef, rows)
-        for i in 1:rows
-            raw = zero(UInt64)
-            for (j, byte) in enumerate(_jmp_take(r, 8))
-                raw |= UInt64(byte) << (8 * (j - 1))
-            end
-            value = reinterpret(Float64, raw)
-            data[i] = isnan(value) ? missing : value
+    if compressed
+        inner_kind, pr = _jmp_decompress_payload(r, max_bytes, name)
+        _jmp_end(r)
+        if is_numeric
+            inner_kind == 1 || _jmp_error("unexpected compressed numeric inner kind $inner_kind for $(repr(name)).")
+            data = _jmp_decode_numeric_payload(pr, width, rows, name)
+        else
+            inner_kind == 2 || _jmp_error("unexpected compressed text inner kind $inner_kind for $(repr(name)).")
+            data = _jmp_decode_text_payload(pr, width, rows)
         end
-    elseif width > 0
-        width <= div(r.stop - r.pos, max(rows, 1)) || _jmp_error("text width exceeds payload.")
-        r.stop - r.pos == rows * width || _jmp_error("fixed text payload size mismatch.")
-        data = String[]
-        for _ in 1:rows
-            raw = _jmp_take(r, width)
-            z = findfirst(iszero, raw)
-            if z !== nothing
-                all(iszero, @view raw[z:end]) || _jmp_error("nonzero text padding.")
-                raw = @view raw[1:z-1]
-            end
-            push!(data, _jmp_text(raw))
-        end
+        _jmp_end(pr)
+    elseif is_numeric
+        data = _jmp_decode_numeric_payload(r, width, rows, name)
+        _jmp_end(r)
     else
-        length = _jmp_uint(r, 8)
-        length == r.stop - r.pos || _jmp_error("variable text payload size mismatch.")
-        _jmp_uint(r, 1) == 1 || _jmp_error("only byte-sized text lengths are supported.")
-        maximum_length = _jmp_uint(r, 4)
-        lengths = _jmp_take(r, rows)
-        all(n -> n <= maximum_length, lengths) || _jmp_error("text length exceeds its maximum.")
-        sum(Int, lengths) == r.stop - r.pos || _jmp_error("variable text lengths do not cover the payload.")
-        data = [_jmp_text(_jmp_take(r, Int(n))) for n in lengths]
+        data = _jmp_decode_text_payload(r, width, rows)
+        _jmp_end(r)
     end
-    _jmp_end(r)
     metadata = Dict("name" => name, "offset" => start, "end" => stop,
         "data_offset" => data_offset, "storage_header_hex" => header_hex,
         "properties" => expressions, "property_records" => _jmp_raw(bytes, properties),
@@ -206,23 +331,40 @@ function _jmp_live_properties(expressions)
         m = match(Regex(key * raw"\(\s*(-?[0-9.]+(?:[eE][-+]?[0-9]+)?)"), text)
         m === nothing ? nothing : tryparse(Float64, m.captures[1])
     end
+    pair_numbers(text, key) = begin
+        m = match(Regex(key * raw"\(\s*(-?[0-9.]+(?:[eE][-+]?[0-9]+)?)(?:\s*,\s*(-?[0-9.]+(?:[eE][-+]?[0-9]+)?))?\s*\)"), text)
+        m === nothing && return (nothing, nothing)
+        v1 = tryparse(Float64, m.captures[1])
+        v2 = m.captures[2] === nothing ? nothing : tryparse(Float64, m.captures[2])
+        return (v1, v2)
+    end
     for e in expressions
         try
             if (m = match(r"^Notes\(\s*\"((?:[^\"\\]|\\.)*)\"\s*\)$"s, e)) !== nothing
                 push!(props, Notes(m.captures[1]))
             elseif (m = match(r"^Units\(\s*\"((?:[^\"\\]|\\.)*)\"\s*\)$"s, e)) !== nothing
                 push!(props, Units(m.captures[1]))
-            elseif (m = match(r"^Design Role\(\s*Design Role\(\s*\"([^\"]*)\"\s*\)\s*\)$", e)) !== nothing
-                push!(props, DesignRole(m.captures[1]))
+            elseif (m = match(r"^Design Role\(\s*Design ?Role\(\s*\"?([^\"\)]+?)\"?\s*\)\s*\)$", e)) !== nothing
+                push!(props, DesignRole(strip(m.captures[1])))
             elseif (m = match(r"^Value Order\(\s*\{\s*Custom Order\(\s*\{(.*)\}\s*\)\s*\}\s*\)$"s, e)) !== nothing
                 levels = quoted(m.captures[1])
                 isempty(levels) || push!(props, ValueOrder(levels))
             elseif (m = match(r"^Coding\(\s*\{\s*(-?[0-9.eE+-]+)\s*,\s*(-?[0-9.eE+-]+)\s*\}\s*\)$", e)) !== nothing
                 push!(props, Coding(parse(Float64, m.captures[1]), parse(Float64, m.captures[2])))
+            elseif (m = match(r"^Mixture\(\s*\{\s*(-?[0-9.eE+-]+)\s*,\s*(-?[0-9.eE+-]+)\b", e)) !== nothing
+                if !any(p -> p isa Coding, props)
+                    lo_m, hi_m = parse(Float64, m.captures[1]), parse(Float64, m.captures[2])
+                    lo_m < hi_m && push!(props, Coding(lo_m, hi_m))
+                end
             elseif startswith(e, "Response Limits(")
                 g = match(r"Goal\(\s*\"?([A-Za-z ]+?)\"?\s*\)", e)
-                g === nothing || push!(props, ResponseLimits(goal = strip(g.captures[1]), lower = number(e, "Lower"),
-                    middle = number(e, "Middle"), upper = number(e, "Upper"), importance = number(e, "Importance")))
+                if g !== nothing
+                    lo, ld = pair_numbers(e, "Lower")
+                    mi, md = pair_numbers(e, "Middle")
+                    up, hd = pair_numbers(e, "Upper")
+                    push!(props, ResponseLimits(goal = strip(g.captures[1]), lower = lo, middle = mi, upper = up,
+                        importance = number(e, "Importance"), low_d = ld, mid_d = md, high_d = hd))
+                end
             end
         catch err
             err isa ArgumentError || rethrow()     # an unreadable property stays raw metadata only
@@ -289,14 +431,16 @@ end
 """
     read_jmp(path; max_bytes = 134217728, max_cells = 10000000) -> DataTable
 
-Read the observed uncompressed, little-endian JMP format-7 profile: Float64,
-fixed-width UTF-8 and UTF-8 with byte-sized row lengths. Other layouts fail
-with `ArgumentError`. This is a read-only importer, not a general JMP reader.
+Read the observed little-endian format-7 `.jmp` table profile: uncompressed or
+gzip-compressed Float64 and compact signed integers (Int8/Int16/Int32),
+fixed-width UTF-8, and variable-length UTF-8 (1/2/4-byte row lengths), plus
+table variables and column properties. Other layouts fail with `ArgumentError`.
+This is a read-only importer.
 
 Stored scripts and formulas are preserved as text and never run by import.
-JSL formulas remain in raw metadata rather than live `Formula` properties.
+Formulas remain in raw metadata rather than live `Formula` properties.
 Column properties and unknown table records are retained in `metadata["jmp"]`
-as text or hex with source offsets and SHA-256. JMP row-state bytes are retained
+as text or hex with source offsets and SHA-256. Row-state bytes are retained
 there but are not applied; `metadata["import_warnings"]` records that limitation.
 Save the imported table as `.qf` to retain this metadata.
 """
@@ -337,12 +481,13 @@ function read_jmp(path::AbstractString; max_bytes::Integer = 134217728,
     push!(offsets, length(bytes))
     cols = Column[]
     column_metadata = Dict{String,Any}[]
+    max_col_bytes = Int(min(max_bytes, typemax(Int) - 1))
     for i in 1:columns
-        col, metadata = _jmp_column(bytes, offsets[i], offsets[i+1], rows)
+        col, metadata = _jmp_column(bytes, offsets[i], offsets[i+1], rows; max_bytes = max_col_bytes)
         push!(cols, col)
         push!(column_metadata, metadata)
     end
-    scripts, originals = _jmp_scripts(bytes, blocks)
+    scripts, originals, table_vars = _jmp_scripts(bytes, blocks)
     warnings = String[]
     if any(c -> any(s -> startswith(s, "Formula("), c["properties"]), column_metadata)
         push!(warnings, "JMP formulas are stored as cached values and are not recalculated.")
@@ -356,12 +501,13 @@ function read_jmp(path::AbstractString; max_bytes::Integer = 134217728,
     end
     metadata = Dict{String,Any}("import_format" => "jmp", "source_path" => abspath(path),
         "import_warnings" => warnings, "jmp" => Dict(
-            "profile" => "format-7-le-uncompressed-observed", "version" => 7,
+            "profile" => "format-7-le-observed", "version" => 7,
             "sha256" => bytes2hex(SHA.sha256(bytes)), "file_size" => length(bytes),
             "column_directory_offset" => directory_offset,
             "table_properties" => _jmp_raw(bytes, properties),
             "table_blocks" => _jmp_raw(bytes, blocks), "columns" => column_metadata,
-            "scripts" => originals, "scripts_executed" => false,
+            "scripts" => originals, "table_variables" => table_vars,
+            "scripts_executed" => false,
             "formula_values_are_cached" => true,
             "row_states_applied" => false))
     _jmp_apply_groups!(metadata, bytes, properties, cols, scripts)

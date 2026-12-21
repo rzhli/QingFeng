@@ -6,6 +6,7 @@ authors = ["QingFeng contributors"]
 [deps]
 Arrow = "69666777-d1a9-59fb-9406-91d4454c9d45"
 CSV = "336ed68f-0bac-5ca0-87d4-7b16caf5d00b"
+CodecZlib = "944b1d66-785c-5afd-91f1-9de20f533193"
 DataFrames = "a93c6f00-e57d-5684-b7b6-d8193f3e46c0"
 QFCore = "3f6a5c1e-8d21-4b7a-9c44-0d5e7a9b1001"
 JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
@@ -20,6 +21,7 @@ QFCore = {path = "../QFCore"}
 [compat]
 Arrow = "2.8.1"
 CSV = "0.10"
+CodecZlib = "0.7"
 DataFrames = "1"
 JSON = "1.13"
 julia = "1.11"
