@@ -212,6 +212,7 @@ pub struct FitProfilersState {
     pub generation: u64,
     pub show_profiler: bool,
     pub show_desirability: bool,
+    pub show_ci: bool,
     pub show_importance: bool,
     pub show_contour: bool,
     pub show_surfaces: bool,
@@ -257,6 +258,7 @@ impl Default for FitProfilersState {
             generation: 0,
             show_profiler: false,
             show_desirability: true,
+            show_ci: true,
             show_importance: false,
             show_contour: false,
             show_surfaces: true,
@@ -1336,31 +1338,83 @@ impl FitProfilersState {
     fn show_prediction_profiler(&mut self, ui: &mut Ui, busy: bool) -> Option<Value> {
         let mut req = None;
         let mut changed = false;
-        egui::CollapsingHeader::new(t("Prediction Profiler", "预测刻画器"))
-            .id_salt("sls_prediction_profiler")
-            .default_open(true)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(format!(
-                        "{}: {:.4}{}",
-                        t("Overall Desirability", "综合意愿"),
-                        self.overall_desirability,
-                        if self.feasible { "" } else { " (constraint violated)" }
-                    ));
-                    ui.checkbox(&mut self.show_desirability, t("Desirability Functions", "意愿函数"));
+        let mut optimize_now = false;
+        let pp_id = ui.make_persistent_id("sls_prediction_profiler");
+        let mut pp_state = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            pp_id,
+            true,
+        );
+        let pp_hdr = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let (tri_rect, tri_resp) =
+                    ui.allocate_exact_size(vec2(14.0, 16.0), egui::Sense::click());
+                let c = tri_rect.center();
+                let tri_col = if tri_resp.hovered() {
+                    Color32::from_rgb(220, 48, 56)
+                } else {
+                    Color32::from_rgb(190, 36, 46)
+                };
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)],
+                    tri_col,
+                    Stroke::NONE,
+                ));
+                egui::Popup::menu(&tri_resp).show(|ui| {
+                    ui.menu_button(t("Optimization and Desirability", "优化和意愿"), |ui| {
+                        ui.checkbox(
+                            &mut self.show_desirability,
+                            t("Desirability Functions", "意愿函数"),
+                        );
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(t("Maximize Desirability", "最大化意愿")))
+                            .clicked()
+                        {
+                            optimize_now = true;
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(t("Maximize and Remember", "最大化并记住")))
+                            .clicked()
+                        {
+                            let n = self.remembered.len() + 1;
+                            self.remember_current(format!("Opt {n}"));
+                            optimize_now = true;
+                            ui.close();
+                        }
+                        if ui.button(t("Remember Settings", "记住设置")).clicked() {
+                            let n = self.remembered.len() + 1;
+                            self.remember_current(format!("Setting {n}"));
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.checkbox(
+                            &mut self.show_optimization,
+                            t("Optimization Control Panel", "优化控制面板"),
+                        );
+                    });
+                    ui.checkbox(&mut self.show_ci, t("Confidence Intervals", "置信区间"));
+                    ui.separator();
+                    ui.menu_button(t("Assess Variable Importance", "评估变量重要性"), |ui| {
+                        if ui
+                            .checkbox(
+                                &mut self.show_importance,
+                                t("Independent Uniform Inputs", "独立均匀输入"),
+                            )
+                            .changed()
+                            && self.show_importance
+                            && self.importance.factors.is_empty()
+                        {
+                            changed = true;
+                        }
+                    });
+                    ui.checkbox(&mut self.show_contour, t("Contour Profiler", "等高线刻画器"));
+                    ui.separator();
                     if ui
-                        .checkbox(&mut self.show_importance, t("Variable Importance", "评估变量重要性"))
-                        .changed()
-                        && self.show_importance
-                        && self.importance.factors.is_empty()
+                        .add_enabled(!busy, egui::Button::new(t("Reset Factors", "重置因子")))
+                        .clicked()
                     {
-                        changed = true;
-                    }
-                    if ui.add_enabled(!busy, egui::Button::new(t("Remember Settings", "记住设置"))).clicked() {
-                        let n = self.remembered.len() + 1;
-                        self.remember_current(format!("Setting {n}"));
-                    }
-                    if ui.add_enabled(!busy, egui::Button::new(t("Reset Factors", "重置因子"))).clicked() {
                         for f in &mut self.factors {
                             if f.continuous {
                                 f.current = (f.low + f.high) * 0.5;
@@ -1369,8 +1423,12 @@ impl FitProfilersState {
                             }
                         }
                         changed = true;
+                        ui.close();
                     }
-                    if ui.add_enabled(!busy, egui::Button::new(t("Reset Axes", "重置坐标轴"))).clicked() {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(t("Reset Axes", "重置坐标轴")))
+                        .clicked()
+                    {
                         for f in &mut self.factors {
                             f.view_low = f.low;
                             f.view_high = f.high;
@@ -1379,12 +1437,50 @@ impl FitProfilersState {
                             r.y_view = None;
                         }
                         changed = true;
+                        ui.close();
                     }
-                    ui.weak(t(
-                        "Drag red lines to predict · Drag bottom-right corner to resize · Drag axis (or Ctrl+scroll) to pan/zoom · Double-click axis to reset",
-                        "拖动红线实时预测 · 拖动右下角缩放图表 · 拖动坐标轴（或 Ctrl+滚轮）平移/缩放 · 双击坐标轴还原",
-                    ));
+                    ui.separator();
+                    ui.menu_button(t("Appearance", "外观"), |ui| {
+                        ui.checkbox(
+                            &mut self.colorize_profiler,
+                            t("Colorize Profiler", "按重要性着色刻画器"),
+                        );
+                        ui.separator();
+                        if ui.button(t("Compact Size", "紧凑尺寸")).clicked() {
+                            self.profiler_cell_w = Some(68.0);
+                            self.profiler_cell_h = Some(48.0);
+                            ui.close();
+                        }
+                        if ui.button(t("Default Size", "默认尺寸")).clicked() {
+                            self.profiler_cell_w = None;
+                            self.profiler_cell_h = None;
+                            ui.close();
+                        }
+                        if ui.button(t("Large Size", "大尺寸")).clicked() {
+                            self.profiler_cell_w = Some(124.0);
+                            self.profiler_cell_h = Some(86.0);
+                            ui.close();
+                        }
+                    });
                 });
+                let lbl_resp = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(t("Prediction Profiler", "预测刻画器")).strong(),
+                    )
+                    .sense(egui::Sense::click()),
+                );
+                if lbl_resp.clicked() {
+                    pp_state.toggle(ui);
+                }
+                if !self.feasible {
+                    ui.colored_label(
+                        Color32::DARK_RED,
+                        t("(constraint violated)", "（违反约束）"),
+                    );
+                }
+            })
+            .response;
+        pp_state.show_body_indented(&pp_hdr, ui, |ui| {
 
                 let vis_f: Vec<usize> = self
                     .factors
@@ -1516,7 +1612,7 @@ impl FitProfilersState {
                                         val_font.clone(),
                                         Color32::from_rgb(196, 38, 52),
                                     );
-                                    let has_ci = (resp.ci_high - resp.ci_low).abs() > 1e-9;
+                                    let has_ci = self.show_ci && (resp.ci_high - resp.ci_low).abs() > 1e-9;
                                     let ci_text = if has_ci {
                                         format!("[{:.3},\n{:.3}]", resp.ci_low, resp.ci_high)
                                     } else {
@@ -1629,7 +1725,7 @@ impl FitProfilersState {
                                             } else {
                                                 (0..n).map(|k| k as f64 / (n - 1) as f64).collect()
                                             };
-                                            if cv.ci_low.len() == n && cv.ci_high.len() == n && n >= 2 {
+                                            if self.show_ci && cv.ci_low.len() == n && cv.ci_high.len() == n && n >= 2 {
                                                 let band_fill = Color32::from_rgba_unmultiplied(150, 165, 190, 62);
                                                 for k in 0..(n - 1) {
                                                     let quad = vec![
@@ -2635,7 +2731,10 @@ impl FitProfilersState {
                     });
                 }
             });
-        if changed && !busy && !self.pending {
+        if optimize_now && !busy && !self.pending {
+            self.pending = true;
+            req = Some(self.build_optimize_request());
+        } else if changed && !busy && !self.pending {
             self.pending = true;
             req = Some(self.build_profile_request());
         }

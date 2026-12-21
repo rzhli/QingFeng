@@ -4479,8 +4479,8 @@ impl Workbench {
                         self.fit_profilers.reset_for_new_report(self.snapshot.table_generation);
                     }
                     profiler_req = self.fit_profilers.show(ui, self.busy);
-                    ui.separator();
                     if is_fit {
+                        ui.separator();
                         let (act, missing) = crate::fit_report::show(
                             ui,
                             self.report_seq,
@@ -4492,18 +4492,6 @@ impl Workbench {
                         );
                         fit_action = act;
                         missing_plots = missing;
-                    } else {
-                        render_nodes(
-                            ui,
-                            self.report_seq,
-                            &self.snapshot.report.nodes,
-                            &self.snapshot.plot_paths,
-                            &mut self.textures,
-                            &mut self.plot_tools,
-                            0,
-                            self.snapshot.report.nodes.len(),
-                            &mut missing_plots,
-                        );
                     }
                 } else {
                     render_nodes(
