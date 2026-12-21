@@ -3600,7 +3600,7 @@ impl FitProfilersState {
                                             .x
                                     })
                                     .fold(0.0_f32, f32::max);
-                                (max_w + 18.0).max(88.0)
+                                (max_w + 26.0).max(96.0)
                             };
                             let contour_w = measure_col(
                                 t("Contour", "等高线"),
@@ -3615,28 +3615,40 @@ impl FitProfilersState {
                                 self.responses.iter().map(|r| r.hi_limit.as_str()).collect(),
                             );
 
-                            egui::Grid::new("cp_resp_grid").striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
-                                ui.strong(t("Response", "响应"));
-                                ui.strong(t("Contour", "等高线"));
-                                ui.strong(t("Current Y", "当前 Y"));
-                                ui.strong(t("Lo Limit", "下限"));
-                                ui.strong(t("Hi Limit", "上限"));
-                                ui.end_row();
-                                for (ri, r) in self.responses.iter_mut().enumerate() {
-                                    let col = PALETTE[ri % PALETTE.len()];
-                                    ui.horizontal(|ui| {
-                                        ui.checkbox(&mut r.show_contour, "");
-                                        ui.colored_label(col, format!("■ {}", r.name));
-                                    });
-                                    let rc = ui.add(egui::TextEdit::singleline(&mut r.contour_level).desired_width(contour_w));
-                                    crate::text_menu::attach(&rc, &mut r.contour_level, true);
-                                    ui.label(format!("{:.4}", r.current_y));
-                                    let rl = ui.add(egui::TextEdit::singleline(&mut r.lo_limit).desired_width(lo_w));
-                                    crate::text_menu::attach(&rl, &mut r.lo_limit, true);
-                                    let rh = ui.add(egui::TextEdit::singleline(&mut r.hi_limit).desired_width(hi_w));
-                                    crate::text_menu::attach(&rh, &mut r.hi_limit, true);
+                            ui.scope(|ui| {
+                                let vis = ui.visuals_mut();
+                                vis.extreme_bg_color = Color32::WHITE;
+                                vis.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_gray(165));
+                                vis.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(70, 125, 200));
+                                vis.widgets.active.bg_stroke = Stroke::new(1.2_f32, Color32::from_rgb(45, 105, 195));
+                                egui::Grid::new("cp_resp_grid").striped(true).spacing([10.0, 5.0]).show(ui, |ui| {
+                                    ui.strong(t("Response", "响应"));
+                                    ui.strong(t("Contour", "等高线"));
+                                    ui.strong(t("Current Y", "当前 Y"));
+                                    ui.strong(t("Lo Limit", "下限"));
+                                    ui.strong(t("Hi Limit", "上限"));
                                     ui.end_row();
-                                }
+                                    let draw_cp_input = |ui: &mut Ui, buf: &mut String, w: f32| {
+                                        let r = ui.add_sized(
+                                            vec2(w, 22.0),
+                                            egui::TextEdit::singleline(buf)
+                                                .margin(egui::Margin::symmetric(6, 3)),
+                                        );
+                                        crate::text_menu::attach(&r, buf, true);
+                                    };
+                                    for (ri, r) in self.responses.iter_mut().enumerate() {
+                                        let col = PALETTE[ri % PALETTE.len()];
+                                        ui.horizontal(|ui| {
+                                            ui.checkbox(&mut r.show_contour, "");
+                                            ui.colored_label(col, format!("■ {}", r.name));
+                                        });
+                                        draw_cp_input(ui, &mut r.contour_level, contour_w);
+                                        ui.label(format!("{:.4}", r.current_y));
+                                        draw_cp_input(ui, &mut r.lo_limit, lo_w);
+                                        draw_cp_input(ui, &mut r.hi_limit, hi_w);
+                                        ui.end_row();
+                                    }
+                                });
                             });
                         });
                     });
