@@ -206,6 +206,11 @@ pub struct VariableImportance {
     pub marginal_xs: Vec<Vec<f64>>,
     pub marginal_means: Vec<Vec<Vec<f64>>>,
     pub marginal_sds: Vec<Vec<Vec<f64>>>,
+    pub marginal_data_xs: Vec<Vec<f64>>,
+    pub marginal_data_ys: Vec<Vec<f64>>,
+    pub marginal_data_colors: Vec<i64>,
+    pub marginal_data_markers: Vec<i64>,
+    pub marginal_data_hidden: Vec<bool>,
 }
 
 pub struct FitProfilersState {
@@ -1254,6 +1259,13 @@ impl FitProfilersState {
                     .map(|row| row.as_array().into_iter().flatten().map(to_f64s).collect())
                     .collect()
             };
+            let to_f64s_nan = |v: &Value| -> Vec<f64> {
+                v.as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|x| x.as_f64().unwrap_or(f64::NAN))
+                    .collect()
+            };
             self.importance = VariableImportance {
                 factors: fs.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
                 responses: vi["responses"]
@@ -1269,6 +1281,26 @@ impl FitProfilersState {
                 marginal_xs: marg["xs"].as_array().into_iter().flatten().map(to_f64s).collect(),
                 marginal_means: to_2d(&marg["means"]),
                 marginal_sds: to_2d(&marg["sds"]),
+                marginal_data_xs: marg["data_xs"].as_array().into_iter().flatten().map(to_f64s_nan).collect(),
+                marginal_data_ys: marg["data_ys"].as_array().into_iter().flatten().map(to_f64s_nan).collect(),
+                marginal_data_colors: marg["data_colors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|x| x.as_i64().unwrap_or(0))
+                    .collect(),
+                marginal_data_markers: marg["data_markers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|x| x.as_i64().unwrap_or(0))
+                    .collect(),
+                marginal_data_hidden: marg["data_hidden"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|x| x.as_bool().unwrap_or(false))
+                    .collect(),
             };
         }
         self.loaded = true;
@@ -2612,12 +2644,40 @@ impl FitProfilersState {
                                                                     }
                                                                 }
                                                                 if self.marginal_show_data {
-                                                                    for k in 0..n {
-                                                                        p.circle_filled(
-                                                                            to_pt(xs[k], ms[k]),
-                                                                            1.8,
-                                                                            Color32::from_gray(60),
-                                                                        );
+                                                                    if let (Some(dxs), Some(dys)) = (
+                                                                        self.importance.marginal_data_xs.get(fi),
+                                                                        self.importance.marginal_data_ys.get(ri),
+                                                                    ) {
+                                                                        let n_rows = dxs.len().min(dys.len());
+                                                                        for row_i in 0..n_rows {
+                                                                            if self.importance.marginal_data_hidden.get(row_i).copied().unwrap_or(false) {
+                                                                                continue;
+                                                                            }
+                                                                            let xv = dxs[row_i];
+                                                                            let yv = dys[row_i];
+                                                                            if !(xv.is_finite() && yv.is_finite()) {
+                                                                                continue;
+                                                                            }
+                                                                            let pt = to_pt(xv, yv);
+                                                                            let col_code = self.importance.marginal_data_colors.get(row_i).copied().unwrap_or(0);
+                                                                            let mk_code = self.importance.marginal_data_markers.get(row_i).copied().unwrap_or(0);
+                                                                            let col = match col_code {
+                                                                                2 => Color32::from_rgb(208, 42, 42),
+                                                                                3 => Color32::from_rgb(40, 148, 68),
+                                                                                4 => Color32::from_rgb(42, 108, 210),
+                                                                                5 => Color32::from_rgb(220, 128, 24),
+                                                                                _ => Color32::from_gray(25),
+                                                                            };
+                                                                            if mk_code == 9 {
+                                                                                let r_s = 3.2_f32;
+                                                                                let st = Stroke::new(1.0_f32, col);
+                                                                                p.line_segment([pt + vec2(0.0, -r_s), pt + vec2(0.0, r_s)], st);
+                                                                                p.line_segment([pt + vec2(-r_s * 0.866, -r_s * 0.5), pt + vec2(r_s * 0.866, r_s * 0.5)], st);
+                                                                                p.line_segment([pt + vec2(-r_s * 0.866, r_s * 0.5), pt + vec2(r_s * 0.866, -r_s * 0.5)], st);
+                                                                            } else {
+                                                                                p.circle_filled(pt, 1.8, col);
+                                                                            }
+                                                                        }
                                                                     }
                                                                 }
                                                                 if self.marginal_show_estimate {

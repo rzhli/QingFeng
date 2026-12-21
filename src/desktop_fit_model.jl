@@ -455,7 +455,7 @@ function _build_sls_profile_payload(table::DataTable, fits::Vector{QFStats.FitMo
                 marg_sds[r][j] = s_arr[r]
             end
         end
-        out["variable_importance"] = Dict{String,Any}(
+        vi_out = Dict{String,Any}(
             "factors" => String.(vi.factors),
             "responses" => String.(vi.responses),
             "overall_main" => vi.overall_main,
@@ -468,8 +468,65 @@ function _build_sls_profile_payload(table::DataTable, fits::Vector{QFStats.FitMo
                 "sds" => marg_sds,
             ),
         )
+        _attach_marginal_table_data!(vi_out, table, String.(vi.factors), String.(vi.responses))
+        out["variable_importance"] = vi_out
     end
     return out
+end
+
+function _attach_marginal_table_data!(vi::Dict{String,Any}, table::DataTable,
+                                      fnames::Vector{String}, ynames::Vector{String})
+    marg = get(vi, "marginal", nothing)
+    marg isa Dict{String,Any} || return vi
+    nr = n_rows(table)
+    rs = table.row_states
+    data_xs = Vector{Vector{Float64}}(undef, length(fnames))
+    for (j, fn) in enumerate(fnames)
+        v = fill(NaN, nr)
+        if has_column(table, fn)
+            col = column(table, fn)
+            if col.modeling_type === :Continuous && col.data_type === :Numeric
+                @inbounds for i in 1:nr
+                    val = col.data[i]
+                    val isa Real && isfinite(val) && (v[i] = Float64(val))
+                end
+            else
+                lvls = String[]
+                lmap = Dict{String,Int}()
+                for val in col.data
+                    ismissing(val) && continue
+                    s = string(val)
+                    if !haskey(lmap, s)
+                        push!(lvls, s)
+                        lmap[s] = length(lvls)
+                    end
+                end
+                @inbounds for i in 1:nr
+                    val = col.data[i]
+                    ismissing(val) || (v[i] = Float64(get(lmap, string(val), 0)))
+                end
+            end
+        end
+        data_xs[j] = v
+    end
+    data_ys = Vector{Vector{Float64}}(undef, length(ynames))
+    for (r, yn) in enumerate(ynames)
+        v = fill(NaN, nr)
+        if has_column(table, yn)
+            col = column(table, yn)
+            @inbounds for i in 1:nr
+                val = col.data[i]
+                val isa Real && isfinite(val) && (v[i] = Float64(val))
+            end
+        end
+        data_ys[r] = v
+    end
+    marg["data_xs"] = data_xs
+    marg["data_ys"] = data_ys
+    marg["data_colors"] = Int[Int(rs.color[i]) for i in 1:nr]
+    marg["data_markers"] = Int[Int(rs.marker[i]) for i in 1:nr]
+    marg["data_hidden"] = Bool[Bool(rs.hidden[i]) for i in 1:nr]
+    return vi
 end
 
 function _parse_opt_constraints(request)
@@ -2800,16 +2857,18 @@ function _build_formula_profile_payload(table::DataTable, factors, ys::Vector{St
         # Include marginalized blocking/random factors (e.g. Block) as independent uniform inputs
         # when computing total output variance Var(Y) so Sobol indices for responses containing
         # block terms match the full-model variance decomposition while reporting only active factors.
-        if !isempty(marginal_factors)
+        vi_out = if !isempty(marginal_factors)
             extra = _fp_factor_specs(table, String[String(s) for s in marginal_factors], Dict{Symbol,Tuple{Float64,Float64}}())
             vi_factors = vcat(factors, extra)
             vi_cset = _try_compile_formula_set(vi_factors, asts)
-            out["variable_importance"] = _fp_variable_importance(vi_factors, ys, asts;
+            _fp_variable_importance(vi_factors, ys, asts;
                 compiled = vi_cset, n_report_factors = length(factors))
         else
-            out["variable_importance"] = _fp_variable_importance(factors, ys, asts;
+            _fp_variable_importance(factors, ys, asts;
                 compiled = cset, marginal_factors = marginal_factors)
         end
+        _attach_marginal_table_data!(vi_out, table, String[String(f.name) for f in factors], ys)
+        out["variable_importance"] = vi_out
     end
     return out
 end
