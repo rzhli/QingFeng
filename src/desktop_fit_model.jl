@@ -2159,11 +2159,13 @@ function _fp_eval_compiled!(cset::_CompiledFormulaSet, settings::Dict{Symbol,Any
 end
 
 function _fp_variable_importance_compiled(cset::_CompiledFormulaSet, factors, ys::Vector{String},
-                                          N::Int, seed::Int)
+                                          N::Int, seed::Int;
+                                          n_report_factors::Int = length(factors))
     d = length(factors)
+    d_rep = clamp(n_report_factors, 0, d)
     m = length(ys)
-    main_mat = zeros(Float64, m, d)
-    total_mat = zeros(Float64, m, d)
+    main_mat = zeros(Float64, m, d_rep)
+    total_mat = zeros(Float64, m, d_rep)
     M_tot = max(4096, N)
     M_q = 256
     bases = Int[QFStats._halton_base(j) for j in 1:d]
@@ -2214,7 +2216,7 @@ function _fp_variable_importance_compiled(cset::_CompiledFormulaSet, factors, ys
     # Exact 8-point Gauss-Legendre (or exact level enumeration) + Halton QMC Sobol indices:
     # Main Effect = Var_{X_j}(E_{X_{-j}}[Y | X_j]) / Var(Y)
     # Total Effect = E_{X_{-j}}[Var_{X_j}(Y | X_{-j})] / Var(Y)
-    @inbounds for j in 1:d
+    @inbounds for j in 1:d_rep
         f = factors[j]
         if f.continuous
             mid = 0.5 * (f.low + f.high)
@@ -2275,16 +2277,16 @@ function _fp_variable_importance_compiled(cset::_CompiledFormulaSet, factors, ys
             total_mat[r, j] = st_v
         end
     end
-    overall_main = Float64[sum(@view(main_mat[:, j])) / m for j in 1:d]
-    overall_total = Float64[sum(@view(total_mat[:, j])) / m for j in 1:d]
+    overall_main = Float64[sum(@view(main_mat[:, j])) / m for j in 1:d_rep]
+    overall_total = Float64[sum(@view(total_mat[:, j])) / m for j in 1:d_rep]
     # Marginal Model Plots: E_{X_{-j}}[y_r(x_j, X_{-j})] & SD across Halton draws from A
     M_draw = min(M_q, 96)
-    marg_xs = Vector{Vector{Float64}}(undef, d)
-    marg_means = [Vector{Vector{Float64}}(undef, d) for _ in 1:m]
-    marg_sds = [Vector{Vector{Float64}}(undef, d) for _ in 1:m]
+    marg_xs = Vector{Vector{Float64}}(undef, d_rep)
+    marg_means = [Vector{Vector{Float64}}(undef, d_rep) for _ in 1:m]
+    marg_sds = [Vector{Vector{Float64}}(undef, d_rep) for _ in 1:m]
     sums_m = Vector{Float64}(undef, m)
     sq_m = Vector{Float64}(undef, m)
-    @inbounds for j in 1:d
+    @inbounds for j in 1:d_rep
         f = factors[j]
         grid_vals = f.continuous ? collect(range(f.low, f.high; length = 25)) : collect(1.0:length(f.levels))
         marg_xs[j] = grid_vals
@@ -2320,7 +2322,7 @@ function _fp_variable_importance_compiled(cset::_CompiledFormulaSet, factors, ys
         end
     end
     return Dict{String,Any}(
-        "factors" => String[String(f.name) for f in factors],
+        "factors" => String[String(factors[j].name) for j in 1:d_rep],
         "responses" => copy(ys),
         "overall_main" => overall_main,
         "overall_total" => overall_total,
@@ -2337,7 +2339,8 @@ end
 function _fp_variable_importance(factors, ys::Vector{String}, asts::Vector{Any};
                                  n_samples::Integer = 2048, seed::Integer = 20261216,
                                  compiled::Union{Nothing,_CompiledFormulaSet} = nothing,
-                                 marginal_factors::AbstractSet{Symbol} = Set{Symbol}())
+                                 marginal_factors::AbstractSet{Symbol} = Set{Symbol}(),
+                                 n_report_factors::Int = length(factors))
     d = length(factors)
     m = length(ys)
     N = max(256, Int(n_samples))
@@ -2353,7 +2356,8 @@ function _fp_variable_importance(factors, ys::Vector{String}, asts::Vector{Any};
     end
     cset = compiled === nothing ? _try_compile_formula_set(factors, asts; marginal_factors = marginal_factors) : compiled
     if cset !== nothing
-        return _fp_variable_importance_compiled(cset, factors, ys, max(N, 8192), Int(seed))
+        return _fp_variable_importance_compiled(cset, factors, ys, max(N, 8192), Int(seed);
+            n_report_factors = n_report_factors)
     end
     main_mat = zeros(Float64, m, d)
     total_mat = zeros(Float64, m, d)
@@ -2793,8 +2797,19 @@ function _build_formula_profile_payload(table::DataTable, factors, ys::Vector{St
         "contour" => contour_payload,
     )
     if include_importance
-        out["variable_importance"] = _fp_variable_importance(factors, ys, asts;
-            compiled = cset, marginal_factors = marginal_factors)
+        # Include marginalized blocking/random factors (e.g. Block) as independent uniform inputs
+        # when computing total output variance Var(Y) so Sobol indices for responses containing
+        # block terms match the full-model variance decomposition while reporting only active factors.
+        if !isempty(marginal_factors)
+            extra = _fp_factor_specs(table, String[String(s) for s in marginal_factors], Dict{Symbol,Tuple{Float64,Float64}}())
+            vi_factors = vcat(factors, extra)
+            vi_cset = _try_compile_formula_set(vi_factors, asts)
+            out["variable_importance"] = _fp_variable_importance(vi_factors, ys, asts;
+                compiled = vi_cset, n_report_factors = length(factors))
+        else
+            out["variable_importance"] = _fp_variable_importance(factors, ys, asts;
+                compiled = cset, marginal_factors = marginal_factors)
+        end
     end
     return out
 end
