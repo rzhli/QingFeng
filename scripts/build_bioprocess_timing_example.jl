@@ -25,16 +25,16 @@ resp_limits = Dict{String,ResponseLimits}(
                                   importance = 1.0, low_d = 0.066, mid_d = 0.95, high_d = 0.9819),
     "Titer"     => ResponseLimits(goal = "Maximize", lower = -3372.07692, middle = -122.07692, upper = 3127.92308,
                                   importance = 7.0, low_d = 0.066, mid_d = 0.50, high_d = 0.9819),
-    "LMW"       => ResponseLimits(goal = "Minimize", lower = -1.18, middle = 1.07, upper = 3.32,
-                                  importance = 1.0, low_d = 0.066, mid_d = 0.10, high_d = 0.9819),
-    "HMW"       => ResponseLimits(goal = "Minimize", lower = -3.83, middle = 1.17, upper = 6.17,
-                                  importance = 1.0, low_d = 0.066, mid_d = 0.50, high_d = 0.9819),
-    "APG"       => ResponseLimits(goal = "Minimize", lower = -8.9721519, middle = -0.2221519, upper = 8.5278481,
-                                  importance = 1.0, low_d = 0.066, mid_d = 0.20, high_d = 0.9819),
-    "BPG"       => ResponseLimits(goal = "Minimize", lower = -2.11, middle = 0.39, upper = 2.89,
-                                  importance = 1.0, low_d = 0.066, mid_d = 0.50, high_d = 0.9819),
-    "Oligo"     => ResponseLimits(goal = "Match Target", lower = -7.51, middle = -1.51, upper = 4.50,
-                                  importance = 1.0, low_d = 0.02, mid_d = 0.50, high_d = 1.0),
+    "LMW"       => ResponseLimits(goal = "Minimize", lower = -1.1806, middle = 1.0694, upper = 3.3194,
+                                  importance = 1.0, low_d = 0.9819, mid_d = 0.10, high_d = 0.066),
+    "HMW"       => ResponseLimits(goal = "Minimize", lower = -3.82603, middle = 1.17397, upper = 6.17397,
+                                  importance = 1.0, low_d = 0.9819, mid_d = 0.50, high_d = 0.066),
+    "APG"       => ResponseLimits(goal = "Minimize", lower = -8.95256, middle = -0.20256, upper = 8.54744,
+                                  importance = 1.0, low_d = 0.9819, mid_d = 0.20, high_d = 0.066),
+    "BPG"       => ResponseLimits(goal = "Minimize", lower = -2.11026, middle = 0.38974, upper = 2.88974,
+                                  importance = 1.0, low_d = 0.9819, mid_d = 0.50, high_d = 0.066),
+    "Oligo"     => ResponseLimits(goal = "Match Target", lower = -7.51333, middle = -1.51333, upper = 4.48667,
+                                  importance = 1.0, low_d = 0.0183, mid_d = 1.0, high_d = 0.0183),
 )
 
 col_notes = Dict{String,String}(
@@ -145,13 +145,13 @@ Source: S. Kienzle, L. Junghans, A. Wittmann, S. Wieschalka, R. Takors, N. E. Ra
 Dataset Structure (78 Bioreactors, Day 14 Harvest):
 • 74 modeling runs across 3 blocks (Block 0: 3, Block 1: 48, Block 2: 23) + 4 Validation runs (2 Static Optimization, 2 Phase-Dependent Optimization).
 • 8 process parameters split across 3 growth phases: Phase 1 Exponential Growth (T1, DO1), Phase 2 Transition (T2, DO2), Phase 3 Production (T3, DO3), plus Seeding Cell Density (SCD) and Feed rate (Feed).
-• Bioreactors 1, 17, and 30 are lactate-accumulating outliers. Default row state excludes those 3 outliers + 4 Validation runs (71 active runs, matching Table S4).
+• Bioreactors 1, 17, and 30 are lactate-accumulating outliers (marked in red *). All 78 rows are active on open; run the embedded Data Filter scripts to switch to Table S3 (n=74) or Table S4 (n=71/68).
 
 Key Paper Findings Reproduced in QingFeng:
 1. Table S3 (WITH outliers, n=74): Run "Data Filter:  - Validation" then "Fit Group: WITH outliers" -> Log[Lactate] R²=0.910, RMSE=0.515, PRESS RMSE=0.556.
-2. Table S4 (WITHOUT outliers, n=71/68): Run "Fit Group: WITHOUT outliers" -> Titer R²=0.984 (RMSE=187.73, PRESS=243.33), APG R²=0.969 (RMSE=0.762), Viability R²=0.948 (RMSE=2.337), BPG R²=0.924, LMW R²=0.934, HMW R²=0.921, Oligo R²=0.941.
-3. Variable Importance (Table S8): Open Prediction Profiler and enable "Variable Importance" -> T1 dominates Titer (~0.64/0.71) while T3 dominates APG (~0.41/0.45) and BPG (~0.33/0.38).
-4. Multivariate Optimization (Table S7 & Table S9): Non-symmetric ResponseLimits (Viability Mid d=0.95, LMW Mid d=0.10, APG Mid d=0.20, Titer Imp=7) are embedded on every response column. Phase-dependent shifting (high T1 -> low T2/T3) decouples Titer from APG, gaining +1.56 g/L Titer while lowering APG by -1.3% vs static constant T."""
+2. Table S4 (WITHOUT outliers, n=71/68): Run "Data Filter:  -1, -17, -30 (Outliers) , -Validation" then "Fit Group: WITHOUT outliers" -> Titer R²=0.984 (RMSE=187.73, PRESS=243.33), APG R²=0.969 (RMSE=0.762), Viability R²=0.948 (RMSE=2.337), BPG R²=0.924, LMW R²=0.934, HMW R²=0.921, Oligo R²=0.941.
+3. Variable Importance & Marginal Model Plots (Table S8): Run "Profiler: Phase_dependent" (or open Prediction Profiler → red triangle → Assess Variable Importance) -> T1 dominates Titer (~0.64/0.71) while T3 dominates APG (~0.41/0.45) and BPG (~0.33/0.38).
+4. Multivariate Optimization (Table S7 & Table S9): Non-symmetric ResponseLimits (Viability Mid d=0.95, LMW Mid d=0.10, APG Mid d=0.20, Titer Imp=7, Oligo Match Target -1.51) are embedded on every response column. Phase-dependent shifting (high T1 -> low T2/T3) decouples Titer from APG, gaining +1.56 g/L Titer while lowering APG by -1.3% vs static constant T."""
 
 table_vars = Dict{String,Any}(
     "Design" => "Phase-Dependent iDOE (3 Growth Phases, 74 modeling + 4 validation runs)",

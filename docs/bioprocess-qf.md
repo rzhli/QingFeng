@@ -1,33 +1,27 @@
-# 在 QingFeng 中同步复现生物过程 DoE
+# 在 QingFeng 中复现生物过程阶段依赖 DoDE 案例
 
-本文记录在 QingFeng 中复现生物过程 DoE 的设计评价功能及其工作副本。
+本文记录在 QingFeng 中复现 CHO 补料分批生物过程阶段依赖实验设计（DoDE，S. Kienzle et al., *Biotechnology Progress*, 2026, DOI: 10.1002/btpr.88508）的全流程操作与核对结果。完整脚本与指标说明另见 [examples/README.md](../examples/README.md)。
 
-## 直接打开本次工作副本
+## 直接打开示例数据表
 
-重新启动 QingFeng，打开 [day14-evaluation.qf](../examples/bioprocess-timing/day14-evaluation.qf)，然后选择 **实验设计 → 设计诊断 → 评估设计… → 评估设计**。
+启动 QingFeng 后，通过 **文件 → 打开** 或 **帮助 → 样本数据文件夹** 打开 [bioprocess-timing.qf](../examples/bioprocess-timing.qf)（含 78 行、99 列、完整列属性、缓存公式与 8 个可一键运行的内置脚本）。
 
-此副本保留作者的 78 行、99 列及原始数据，已排除 4 行 Validation，并保存了下文的 8 因子、编码范围、固定 Block、完整二阶模型及功效设置。应直接得到 **74 个试验、47 个参数、残差自由度 27**。它是独立工作副本，原始数据文件未被改写。
+## 1. 建模与验证划分
 
-完整输出可查看 [中文报告](../examples/bioprocess-timing/qingfeng-design-evaluation.txt) 和 [数值结果 JSON](../examples/bioprocess-timing/qingfeng-design-evaluation.json)。[实现及验证记录](evidence/bioprocess-stage2-20261110.md) 包含真实界面和图形。
+打开 [bioprocess-timing.qf](../examples/bioprocess-timing.qf) 后，默认全部 78 行处于激活状态，且 3 个乳酸积累异常反应器（`#1, #17, #30`）已标红星 `*`：
 
-## 1. 建模与验证分开
+- 点击左侧脚本 **`Data Filter:  - Validation`**，可排除 4 行 `Validation`（剩余 `n = 74` 建模行，对应论文 Table S3）；
+- 点击左侧脚本 **`Data Filter:  -1, -17, -30 (Outliers) , -Validation`**，可排除 4 行 `Validation` 与 3 个异常点（剩余 `n = 71 / 68`，对应论文 Table S4）。
 
-打开 [示例数据表](../examples/bioprocess-timing.qf)，在 **行 → 按条件选择/排除…** 中设置 `Type`、`等于`、`Validation`，预览后排除匹配行。
+## 2. 评价已有设计（Table S1 / S2）
 
-检查左下角：总行数 78、已排除 4。保留 Bioreactor 1、17、30，当前阶段不排除它们。保存工作副本为 `.qf`。
-
-## 2. 评价已有设计（已实现）
-
-选择 **实验设计 → 设计诊断 → 评估设计…**。窗口读取当前数据表，按照实际排除状态计算，不生成新试验。
+先运行 **`Data Filter:  - Validation`**，再选择 **实验设计 → 设计诊断 → 评估设计…**。窗口读取当前数据表并按实际排除状态计算：
 
 1. 勾选 **T1、T2、T3、DO1、DO2、DO3、SCD、Feed**，共 8 个连续因子。
 2. 点击“选中因子范围设为 −1 至 +1”，明确本例的编码区域。不要勾选 Culture Day、SCD_actual、响应或预测列。
-3. **固定区组**选 `Block`。它只加入固定主效应，使用包含行中的三个区组，不与因子自动交互。
-4. **模型**选“完整二阶响应面”。主效应及所有跨阶段两因子交互、平方项均包含在内。
-5. **功效输入**选“效应大小”，填 **3**；预期 RMSE 填 **1**，显著性水平填 **0.05**。
-6. FDS 抽样点数用 **4096**、种子用 **321**。勾选“将评价设置保存在表中”，点击“评估设计”。
-
-报告直接显示设计摘要、因子范围、逐项功效和参数估计、逐行杠杆值及图、FDS 曲线、参数估计相关矩阵及色图。保存 `.qf` 后重新打开“评估设计”，可恢复上述因子、范围、区组、模型和功效设置。
+3. **固定区组**选 `Block`（固定主效应，不与因子自动交互）。
+4. **模型**选“完整二阶响应面”（主效应及所有跨阶段两因子交互、平方项）。
+5. **功效输入**选“效应大小”，填 **3**；预期 RMSE 填 **1**，显著性水平填 **0.05**；FDS 抽样点数用 **4096**、种子用 **321**，点击“评估设计”。
 
 | 核对项 | QingFeng 应得到的值 | 对照 |
 |---|---:|---|
@@ -41,18 +35,11 @@
 | Feed 功效 | 约 0.958 | S2 0.958 |
 | 区组平均预测的平均相对方差 | 0.738172 | QingFeng 对当前模型及连续均匀区域的精确积分值 |
 
-74 个杠杆值全部匹配 S1 的三位小数；S2 中 44 个实验因子项的标准误、VIF、Ri²、功效及两个区组系数标准误均匹配印刷精度。[S2 CSV](../examples/bioprocess-timing/table-s2-power.csv) 可用于逐项核对。
+74 个杠杆值全部匹配 S1 的三位小数；S2 中 44 个实验因子项的标准误、VIF、Ri²、功效及两个区组系数标准误均匹配印刷精度。
 
-“效应大小”有具体定义：主效应与交互项的预期系数等于效应大小÷2，平方项的预期系数等于效应大小。若改选“系数”，输入 3 会直接对全部实验项使用系数 3，得到不同的功效。截距和固定区组的功效显示为空。
+## 3. 多响应拟合、逐步回归、刻画器与独立验证（Table S3–S9）
 
-本报告的预测方差是 **预测均值的方差÷RMSE²**，使用固定区组的等权平均；平均值精确积分，FDS 使用指定种子抽样。它不同于单次新观测的预测区间方差。论文没有保存其 FDS 全部区域设置和抽样参数，因此本次不声称曲线与论文逐像素一致。
-
-评价不读取实测响应，所以 HMW/Oligo 的缺失不会把设计样本数降到 71。因子或 Block 缺失、非有限的行会单独报告并跳过。超出指定区域或模型不满秩时给出错误，保留之前的有效报告。
-
-本入口目前支持连续实验因子和一个固定分类区组；所有项用指定区域编码，不按样本均值再中心化。混料、随机区组、裂区和受约束区域需后续实现。
-
-## 后续同步补齐
-
-下一阶段是通用“拟合模型”中的交互/平方项编辑、固定区组、乳酸自然对数变换及作者模型的诊断输出；之后实现 AICc 剪枝前进＋强遗传、多响应期望度、阶段共享约束及独立验证差值区间。
-
-作者 15 个固定项模型的独立审计已完成；这不代表上述全部桌面交互或模型选择路径已经实现。
+- **Table S3（含异常值 + `Log[Lactate]`）**：运行 `Data Filter:  - Validation` → `Fit Group: WITH outliers`。
+- **Table S4（去异常值 7 响应模型）**：运行 `Data Filter:  -1, -17, -30 (Outliers) , -Validation` → `Fit Group: WITHOUT outliers`，可直接在 `Effect Summary` 中进行 `Remove / Exclude / Add` 交互编辑，并在可拖动缩放的矢量诊断图中核对异常值红星 `*`。
+- **Table S7 / S8（阶段依赖与静态刻画器、变量重要性与边际模型图）**：运行 `Profiler: Phase_dependent`、`Profiler: Phase_dependent, APG + Titer`、`Profiler: Static`、`Profiler: Static, APG + Titer`，查看 95% 置信带、非对称平滑意愿函数、独立均匀输入变量重要性（含红三角重排/着色菜单）、边际模型图及 Optimization 控制面板。
+- **Table S9（独立验证集对照与阶段锁定对比）**：在 Fit Group 报告工具栏点击 **`Optimization`** → `Auto-Detect Phases` → `Compare Locked vs Free`，以及 **`Validation Comparison`** 核对 4 组独立验证运行（2 组阶段依赖 + 2 组静态）的 95% CI / PI 与 `Δ(PD - Static)` 差值区间。

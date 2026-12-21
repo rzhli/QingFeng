@@ -31,16 +31,16 @@
   - **经典与特殊目的设计**：**完全析因设计**（多水平连续/分类因子、单位、响应限值与可调列宽表格）、筛选/部分析因/Plackett-Burman、响应曲面（CCD / Box-Behnken）、混料设计、田口数组、选择设计、MaxDiff、覆盖阵列、空间填充、恒定应力 ALT、非线性设计、BIBD、MSA 设计、组正交超饱和设计，以及 18 项样本量与功效分析器
 - **102 个统计与图形分析平台**
   - **基础统计与回归建模**：分布（25+ 连续/离散分布族、一键全部拟合、拟合优度检验）、以 X 拟合 Y、拟合模型（标准最小二乘、逐步回归、MANOVA、Logistic 回归、广义线性模型 GLM、参数生存、比例风险）
-  - **最小二乘报告内嵌多响应交互式刻画器**：
-    - 实时**预测刻画器（Prediction Profiler）**：含 95% 置信带、可拖动因子垂线、粗体坐标轴与延伸虚线分界、最右侧 **Desirability（意愿）曲线列**与底部**综合意愿曲线行**、Ctrl+滚轮/拖拽坐标轴缩放与“记住的设置”对比表
-    - 多响应**合意性优化（Optimization）**：支持因子上下限、因子锁定与线性约束（$\sum a_i X_i \le b$）
-    - 实时 2D **等高线刻画器（Contour Profiler）**：Marching-Squares 等高线、平滑三角形裁剪纯色阴影（无锯齿，留白即为可行 **Design Space** 并显示边界与当前点 `★` 标记），以及支持独立鼠标旋转的真 **3D 响应曲面图**
-    - 两层紧凑 `Whole Model` 排布、平铺不截断的 `Parameter Estimates` / `Effect Tests`、外部学生化残差、未编码估计值、`FDR PValue`、内联分离式 **`Add`** 与 **`Edit Model`**（`Add / Cross / Nest / Macros / Degree / Transform`）、保存列、一键 **`Save Report...`** HTML 导出，以及跨重启秒开的**内容寻址磁盘图表缓存**
+  - **最小二乘与独立公式报告内嵌多响应交互式刻画器**：
+    - 紧凑且支持右下角拖动缩放的**预测刻画器（Prediction Profiler）**：含 95% 置信带（支持 `Vec Quadratic` 标准误公式编译）、可拖动因子垂线、竖排加粗响应标题、平滑三次 Hermite 与高斯**意愿函数（Desirability）**曲线、基于 Gauss-Legendre + Halton QMC 的**变量重要性（独立均匀输入）**与红三角重排/着色菜单、带真实数据点与异常值标记的**边际模型图（Marginal Model Plots）**以及“记住的设置”对比表
+    - 多响应**合意性优化（Optimization）**：三标签控制面板（`Responses / Factors / Maximization Options`），支持因子上下限、锁定、阶段等式锁定组与线性约束（$\sum a_i X_i \le b$）
+    - 实时 2D **等高线刻画器（Contour Profiler）**：Marching-Squares 等高线、平滑三角形裁剪阴影（留白即为可行 **Design Space** 并显示边界与当前点 `★` 标记），以及支持独立鼠标旋转的真 **3D 响应曲面图**
+    - 交互式矢量诊断图（`Actual by Predicted`、`Effect Leverage`、各类残差图）：支持坐标轴直接拖拽缩放、点击内联编辑标题、右下角拖动缩放与行状态异常值标记；内联 **`Remove` / `Exclude` / `Add`** 与 **`Edit Model`**、逐步回归（Pruned Forward + AICc + Strong Heredity）、独立验证集对照、保存列、一键 **`Save Report...`** HTML 导出与持久化图表缓存
   - **预测建模与专业分析**：神经网络、分割树、Bootstrap 森林、提升树、KNN、朴素贝叶斯、支持向量机 SVM、函数数据分析、高斯过程、**贝叶斯优化**（按需加载 `Turing.jl` MAP/NUTS 扩展 + 内置 **Bayes 优化模拟器**）、时间序列与预测、结构方程模型 SEM、多元分析与聚类、质量与过程控制图、可靠性与生存分析、消费者研究与生命科学分析
 - **多窗口交互式数据表与工作区**
   - 原生 Apache Arrow IPC（`.qf`）数据表格式，单文件完整保存列属性（`Coding`、`DesignRole`、`ResponseLimits`、`Units`、`SpecLimits`、`Formula`、`Notes`）、表变量（`Design`、`Source`、`Notes`）、分组脚本与行状态
   - 完整 13 项**表操作**（含可视化 **QingFeng 查询生成器** `SELECT/WHERE/GROUP BY/ORDER BY/LIMIT` 与 SQL 预览）、**Excel 导入向导**、**批量导入多个文件**，支持 SQLite / PostgreSQL / ODBC / HDF5 / Parquet 连接器
-  - 原生系统剪贴板多行多列复制/粘贴（`Ctrl+V` / `Ctrl+Shift+V` 带列名粘贴）与全输入框右键菜单、**列分布迷你直方图点击刷选并自动重算 `Σ` 统计量**、交互式绘图工具、自包含 HTML 报告发布、12 页首选项，以及完整 QbD 深度过滤案例 **[`examples/depth-filtration.qf`](examples/README.md)**
+  - 原生系统剪贴板多行多列复制/粘贴（`Ctrl+V` / `Ctrl+Shift+V` 带列名粘贴）与全输入框右键菜单、**列分布迷你直方图点击刷选并自动重算 `Σ` 统计量**、交互式绘图工具、自包含 HTML 报告发布、12 页首选项，以及完整生物工艺案例 **[`examples/depth-filtration.qf`](examples/README.md)** 与 **[`examples/bioprocess-timing.qf`](examples/README.md)**
   - 内置 **QingFeng 脚本** 与 **Julia 脚本** 编辑器，配备实时脚本索引、代码段库、括号匹配、代码块折叠与逐句脚本调试器
 
 ---

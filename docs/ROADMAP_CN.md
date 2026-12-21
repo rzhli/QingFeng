@@ -28,7 +28,7 @@ P8  QingFeng Desktop（Rust/egui + jlrs 多窗口桌面） [██████�
 | **统计分析（102 个平台）** | 已完成 | 分布（25+ 分布族）、以 X 拟合 Y、拟合模型（最小二乘内嵌多响应交互式预测刻画器 + Desirability 意愿曲线列/行、等高线刻画器平滑三角形裁剪阴影 + 纯白设计空间 + `★` 标记 + 独立旋转 3D 响应曲面、合意性优化器、外部学生化残差、未编码估计值、`FDR PValue`、内联分离式 `Add` / `Edit Model`（含 `Macros` 与 `Transform`）、保存列、`Save Report...`、持久化图表缓存；逐步回归；MANOVA；Logistic；GLM；生存分析）、神经网络、分割树、Bootstrap 森林、提升树、KNN、朴素贝叶斯、SVM、函数数据分析、高斯过程、贝叶斯优化（`Turing.jl` 按需扩展 + Bayes 优化模拟器）、时间序列、SEM、多元与聚类、控制图与过程能力、可靠性、消费者研究与生命科学 |
 | **图形与可视化** | 95% | 60 种 CairoMakie 2D/3D/三元图渲染器，图形生成器、气泡图、散点图矩阵、平行图、方格图、三维散点、等高线、三元图、曲面图，以及带平滑设计空间阴影、独立旋转 3D 曲面、粗体坐标轴与内容寻址磁盘缓存的交互式刻画器 |
 | **数据表、行与列** | 已完成 | 全部 13 项表操作（含可视化 **QingFeng 查询生成器**）、完整行/列菜单、列属性（`Coding`/`DesignRole`/`ResponseLimits`/`Units`/`SpecLimits`/`Formula`/`Notes`）、表变量（`Design`/`Source`/`Notes`）、分组脚本、列分布直方图点击刷选并自动重算 `Σ` 统计量、原生系统剪贴板多行多列粘贴（`Ctrl+V` / `Ctrl+Shift+V`）与输入框右键菜单 |
-| **脚本、文档与连接器** | 已完成 | QingFeng 脚本与 Julia 脚本编辑器、实时脚本索引、代码段库、括号匹配、代码折叠、逐句调试器；记录/项目/工作流/笔记本/仪表板/插件；Excel 向导、批量导入、SQLite/PostgreSQL/ODBC/HDF5/Parquet 与自包含 HTML 发布；完整 QbD 案例（`examples/depth-filtration.qf` + `examples/README.md`） |
+| **脚本、文档与连接器** | 已完成 | QingFeng 脚本与 Julia 脚本编辑器、实时脚本索引、代码段库、括号匹配、代码折叠、逐句调试器；记录/项目/工作流/笔记本/仪表板/插件；Excel 向导、批量导入、SQLite/PostgreSQL/ODBC/HDF5/Parquet 与自包含 HTML 发布；完整生物工艺案例（`examples/depth-filtration.qf`、`examples/bioprocess-timing.qf` + `examples/README.md`） |
 | **原生多窗口桌面与分发** | 已完成（Linux/Win） | 主窗口、数据表、报告、DOE 设计器、拟合模型、表操作/查询生成器、Bayes 优化模拟器、样本量分析器、文档与脚本编辑器均为原生系统窗口；中英文双语界面；5 任务全量 GitHub Actions CI + 内置 Julia 1.13 运行时的全自包含离线安装包（Linux `.pkg.tar.zst` / `.deb` / `.tar.gz`、Windows NSIS `.exe` / `.zip`） |
 
 ---
