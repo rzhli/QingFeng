@@ -242,6 +242,9 @@ pub struct FitProfilersState {
     pub save_iter_log: bool,
     opt_tab: OptTab,
     edit_desirabilities_open: bool,
+    colorize_profiler: bool,
+    marginal_sync_y: bool,
+    marginal_show_band: bool,
     profiler_cell_w: Option<f32>,
     profiler_cell_h: Option<f32>,
 }
@@ -282,6 +285,9 @@ impl Default for FitProfilersState {
             save_iter_log: false,
             opt_tab: OptTab::Responses,
             edit_desirabilities_open: false,
+            colorize_profiler: false,
+            marginal_sync_y: true,
+            marginal_show_band: true,
             profiler_cell_w: None,
             profiler_cell_h: None,
         }
@@ -1578,7 +1584,30 @@ impl FitProfilersState {
                                         ));
                                     }
                                     let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
-                                    p.rect_filled(rect, 0.0, Color32::WHITE);
+                                    let cell_bg = if self.colorize_profiler {
+                                        let imp_v = self
+                                            .importance
+                                            .factors
+                                            .iter()
+                                            .position(|fnm| fnm == &factor.name)
+                                            .and_then(|if_idx| {
+                                                self.importance
+                                                    .total
+                                                    .get(ri)
+                                                    .and_then(|row| row.get(if_idx))
+                                                    .copied()
+                                            })
+                                            .unwrap_or(0.0)
+                                            .clamp(0.0, 1.0) as f32;
+                                        // White -> soft warm yellow -> soft coral-red heat tint
+                                        let r_c = 255u8;
+                                        let g_c = (255.0 - 75.0 * imp_v).round().clamp(170.0, 255.0) as u8;
+                                        let b_c = (255.0 - 110.0 * imp_v).round().clamp(135.0, 255.0) as u8;
+                                        Color32::from_rgb(r_c, g_c, b_c)
+                                    } else {
+                                        Color32::WHITE
+                                    };
+                                    p.rect_filled(rect, 0.0, cell_bg);
                                     let xlo = factor.view_low;
                                     let xhi = factor.view_high.max(xlo + 1e-9);
                                     if let Some(cv) = curve {
@@ -2083,13 +2112,56 @@ impl FitProfilersState {
 
                 if self.show_importance && !self.importance.factors.is_empty() {
                     ui.add_space(6.0);
-                    egui::CollapsingHeader::new(t(
-                        "Variable Importance: Independent Uniform Inputs",
-                        "变量重要性：独立均匀输入",
-                    ))
-                    .id_salt("sls_var_importance")
-                    .default_open(true)
-                    .show(ui, |ui| {
+                    let vi_id = ui.make_persistent_id("sls_var_importance");
+                    let vi_state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        vi_id,
+                        true,
+                    );
+                    let mut reorder_mode: Option<bool> = None; // Some(true)=main, Some(false)=total
+                    vi_state
+                        .show_header(ui, |ui| {
+                            ui.menu_button(
+                                egui::RichText::new("▾").color(Color32::from_rgb(196, 38, 52)),
+                                |ui| {
+                                    if ui
+                                        .button(t(
+                                            "Reorder factors by main effect importance",
+                                            "按主效应重要性重排因子",
+                                        ))
+                                        .clicked()
+                                    {
+                                        reorder_mode = Some(true);
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .button(t(
+                                            "Reorder factors by total importance",
+                                            "按总效应重要性重排因子",
+                                        ))
+                                        .clicked()
+                                    {
+                                        reorder_mode = Some(false);
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .checkbox(
+                                            &mut self.colorize_profiler,
+                                            t("Colorize Profiler", "按重要性着色刻画器"),
+                                        )
+                                        .clicked()
+                                    {
+                                        ui.close();
+                                    }
+                                },
+                            );
+                            ui.strong(t(
+                                "Variable Importance: Independent Uniform Inputs",
+                                "变量重要性：独立均匀输入",
+                            ));
+                        })
+                        .body(|ui| {
                         let render_vi_table = |ui: &mut Ui, grid_id: (&str, usize), factors: &[String], main: &[f64], total: &[f64]| {
                             let label_bg = if ui.visuals().dark_mode { Color32::from_gray(48) } else { Color32::from_gray(236) };
                             let mut ord: Vec<usize> = (0..factors.len()).collect();
@@ -2214,48 +2286,105 @@ impl FitProfilersState {
                             });
 
                         if !self.importance.marginal_means.is_empty() && !self.importance.marginal_xs.is_empty() {
-                            egui::CollapsingHeader::new(t("Marginal Model Plots", "边际模型图"))
-                                .id_salt("sls_vi_marginal_plots")
-                                .default_open(false)
-                                .show(ui, |ui| {
+                            let mm_id = ui.make_persistent_id("sls_vi_marginal_plots");
+                            let mm_state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ui.ctx(),
+                                mm_id,
+                                false,
+                            );
+                            mm_state
+                                .show_header(ui, |ui| {
+                                    ui.menu_button(
+                                        egui::RichText::new("▾").color(Color32::from_rgb(196, 38, 52)),
+                                        |ui| {
+                                            ui.checkbox(
+                                                &mut self.marginal_sync_y,
+                                                t("Sync Y Scales with Profiler", "与刻画器同步纵坐标范围"),
+                                            );
+                                            ui.checkbox(
+                                                &mut self.marginal_show_band,
+                                                t("Show ±1 SD Band", "显示 ±1 标准差阴影带"),
+                                            );
+                                        },
+                                    );
+                                    ui.strong(t("Marginal Model Plots", "边际模型图"));
+                                })
+                                .body(|ui| {
                                     let mut f_ord: Vec<usize> = (0..self.importance.factors.len()).collect();
                                     f_ord.sort_by(|&a, &b| {
                                         let ta = self.importance.overall_total.get(a).copied().unwrap_or(0.0);
                                         let tb = self.importance.overall_total.get(b).copied().unwrap_or(0.0);
                                         tb.total_cmp(&ta)
                                     });
-                                    let m_cell_w = cell_w.clamp(68.0, 110.0);
-                                    let m_cell_h = cell_h.clamp(50.0, 82.0);
-                                    let m_lbl_w = 48.0_f32;
-                                    let m_yaxis_w = 38.0_f32;
+                                    let m_cell_w = cell_w.clamp(68.0, 92.0);
+                                    let m_cell_h = cell_h.clamp(58.0, 76.0);
+                                    let m_lbl_w = 36.0_f32;
+                                    let m_lbl_font = egui::FontId::proportional(8.5);
                                     let m_xtick_h = 26.0_f32;
+
+                                    // Precompute per-response Y bounds (synced with Profiler response limits/range by default)
+                                    let mut row_bounds: Vec<(f64, f64)> = Vec::with_capacity(self.importance.responses.len());
+                                    let mut max_m_ytick_w = 18.0_f32;
+                                    for (ri, rname) in self.importance.responses.iter().enumerate() {
+                                        let mut ylo = f64::INFINITY;
+                                        let mut yhi = f64::NEG_INFINITY;
+                                        if self.marginal_sync_y {
+                                            if let Some(p_ri) = self.responses.iter().position(|r| &r.name == rname) {
+                                                let r_ref = &self.responses[p_ri];
+                                                let (p_lo, p_hi) = r_ref.y_view.unwrap_or_else(|| self.auto_y_bounds(p_ri, &vis_f));
+                                                ylo = ylo.min(p_lo);
+                                                yhi = yhi.max(p_hi);
+                                                if r_ref.lower.is_finite() && r_ref.upper.is_finite() && r_ref.upper > r_ref.lower {
+                                                    ylo = ylo.min(r_ref.lower);
+                                                    yhi = yhi.max(r_ref.upper);
+                                                }
+                                            }
+                                        }
+                                        if let Some(r_means) = self.importance.marginal_means.get(ri) {
+                                            let r_sds = self.importance.marginal_sds.get(ri);
+                                            for &fi in &f_ord {
+                                                if let Some(ms) = r_means.get(fi) {
+                                                    let sds = r_sds.and_then(|v| v.get(fi));
+                                                    for (k, &mv) in ms.iter().enumerate() {
+                                                        let sd = if self.marginal_show_band {
+                                                            sds.and_then(|s| s.get(k)).copied().unwrap_or(0.0)
+                                                        } else {
+                                                            0.0
+                                                        };
+                                                        if mv.is_finite() {
+                                                            ylo = ylo.min(mv - sd);
+                                                            yhi = yhi.max(mv + sd);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if !(ylo.is_finite() && yhi.is_finite()) {
+                                            ylo = 0.0;
+                                            yhi = 1.0;
+                                        }
+                                        let span = (yhi - ylo).abs().max(1e-6);
+                                        ylo -= 0.06 * span;
+                                        yhi += 0.06 * span;
+                                        for &tv in &nice_ticks(ylo, yhi, 3) {
+                                            let tw = ui
+                                                .painter()
+                                                .layout_no_wrap(fmt_tick(tv), tick_font.clone(), Color32::BLACK)
+                                                .size()
+                                                .x;
+                                            max_m_ytick_w = max_m_ytick_w.max(tw);
+                                        }
+                                        row_bounds.push((ylo, yhi));
+                                    }
+                                    let m_yaxis_w = (max_m_ytick_w + 8.0).clamp(28.0, 48.0);
+
                                     egui::ScrollArea::horizontal().id_salt("sls_marginal_hscroll").show(ui, |ui| {
                                         ui.vertical(|ui| {
                                             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                                             for (ri, rname) in self.importance.responses.iter().enumerate() {
                                                 let Some(r_means) = self.importance.marginal_means.get(ri) else { continue; };
                                                 let r_sds = self.importance.marginal_sds.get(ri);
-                                                let mut ylo = f64::INFINITY;
-                                                let mut yhi = f64::NEG_INFINITY;
-                                                for &fi in &f_ord {
-                                                    if let Some(ms) = r_means.get(fi) {
-                                                        let sds = r_sds.and_then(|v| v.get(fi));
-                                                        for (k, &mv) in ms.iter().enumerate() {
-                                                            let sd = sds.and_then(|s| s.get(k)).copied().unwrap_or(0.0);
-                                                            if mv.is_finite() {
-                                                                ylo = ylo.min(mv - sd);
-                                                                yhi = yhi.max(mv + sd);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                if !(ylo.is_finite() && yhi.is_finite()) {
-                                                    ylo = 0.0;
-                                                    yhi = 1.0;
-                                                }
-                                                let span = (yhi - ylo).abs().max(1e-6);
-                                                ylo -= 0.08 * span;
-                                                yhi += 0.08 * span;
+                                                let (ylo, yhi) = row_bounds[ri];
 
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -2264,13 +2393,18 @@ impl FitProfilersState {
                                                         let lp = ui.painter().with_clip_rect(ui.clip_rect().intersect(rl_rect));
                                                         let mut job = egui::text::LayoutJob::simple(
                                                             rname.clone(),
-                                                            egui::FontId::proportional(9.5),
+                                                            m_lbl_font.clone(),
                                                             Color32::from_gray(25),
-                                                            (m_cell_h - 4.0).max(28.0),
+                                                            (m_cell_h - 4.0).max(32.0),
                                                         );
                                                         job.halign = egui::Align::Center;
                                                         let g = lp.layout_job(job);
-                                                        let pos = rl_rect.center() - g.size() * 0.5;
+                                                        // Hug the right side of rl_rect so the rotated label sits snug next to Y ticks
+                                                        let center = pos2(
+                                                            (rl_rect.right() - g.size().y * 0.5 - 1.0).max(rl_rect.center().x),
+                                                            rl_rect.center().y,
+                                                        );
+                                                        let pos = center - g.size() * 0.5;
                                                         lp.add(
                                                             egui::epaint::TextShape::new(pos, g, Color32::from_gray(25))
                                                                 .with_angle_and_anchor(-std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER),
@@ -2311,17 +2445,19 @@ impl FitProfilersState {
                                                                         crect.bottom() - 4.0 - ty * (crect.height() - 8.0),
                                                                     )
                                                                 };
-                                                                if let Some(sds) = r_sds.and_then(|v| v.get(fi)) {
-                                                                    if sds.len() >= n {
-                                                                        let band_col = Color32::from_rgba_unmultiplied(165, 165, 165, 115);
-                                                                        for k in 0..(n - 1) {
-                                                                            let quad = vec![
-                                                                                to_pt(xs[k], ms[k] - sds[k]),
-                                                                                to_pt(xs[k + 1], ms[k + 1] - sds[k + 1]),
-                                                                                to_pt(xs[k + 1], ms[k + 1] + sds[k + 1]),
-                                                                                to_pt(xs[k], ms[k] + sds[k]),
-                                                                            ];
-                                                                            p.add(egui::Shape::convex_polygon(quad, band_col, Stroke::NONE));
+                                                                if self.marginal_show_band {
+                                                                    if let Some(sds) = r_sds.and_then(|v| v.get(fi)) {
+                                                                        if sds.len() >= n {
+                                                                            let band_col = Color32::from_rgba_unmultiplied(165, 165, 165, 115);
+                                                                            for k in 0..(n - 1) {
+                                                                                let quad = vec![
+                                                                                    to_pt(xs[k], ms[k] - sds[k]),
+                                                                                    to_pt(xs[k + 1], ms[k + 1] - sds[k + 1]),
+                                                                                    to_pt(xs[k + 1], ms[k + 1] + sds[k + 1]),
+                                                                                    to_pt(xs[k], ms[k] + sds[k]),
+                                                                                ];
+                                                                                p.add(egui::Shape::convex_polygon(quad, band_col, Stroke::NONE));
+                                                                            }
                                                                         }
                                                                     }
                                                                 }
@@ -2378,6 +2514,33 @@ impl FitProfilersState {
                                 });
                         }
                     });
+                    if let Some(by_main) = reorder_mode {
+                        let scores = if by_main {
+                            &self.importance.overall_main
+                        } else {
+                            &self.importance.overall_total
+                        };
+                        let imp_factors = &self.importance.factors;
+                        let score_of = |name: &str| -> f64 {
+                            imp_factors
+                                .iter()
+                                .position(|s| s == name)
+                                .and_then(|idx| scores.get(idx).copied())
+                                .unwrap_or(-1.0)
+                        };
+                        let mut perm: Vec<usize> = (0..self.factors.len()).collect();
+                        perm.sort_by(|&a, &b| {
+                            score_of(&self.factors[b].name).total_cmp(&score_of(&self.factors[a].name))
+                        });
+                        let old_factors = std::mem::take(&mut self.factors);
+                        self.factors = perm.iter().map(|&i| old_factors[i].clone()).collect();
+                        for row in &mut self.curves {
+                            if row.len() == perm.len() {
+                                let old_row = std::mem::take(row);
+                                *row = perm.iter().map(|&i| old_row[i].clone()).collect();
+                            }
+                        }
+                    }
                 }
 
                 if !self.remembered.is_empty() {

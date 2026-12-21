@@ -2195,7 +2195,7 @@ function _fp_variable_importance_compiled(cset::_CompiledFormulaSet, factors, ys
         for j in 1:d; x[j] = B[i, j]; end
         for r in 1:m; fB[i, r] = _eval_compiled(formulas[r], x, stack); end
     end
-    vars = Float64[QFStats.Statistics.var(vcat(@view(fA[:, r]), @view(fB[:, r]))) for r in 1:m]
+    vars = Float64[QFStats.Statistics.var(@view(fA[:, r])) for r in 1:m]
     fAB = Matrix{Float64}(undef, N, m)
     @inbounds for j in 1:d
         for i in 1:N
@@ -2209,13 +2209,14 @@ function _fp_variable_importance_compiled(cset::_CompiledFormulaSet, factors, ys
         for r in 1:m
             V = vars[r]
             (isfinite(V) && V > 1e-18) || continue
-            s1 = 0.0; st = 0.0
+            s1_diff = 0.0; st = 0.0
             for i in 1:N
-                s1 += fB[i, r] * (fAB[i, r] - fA[i, r])
-                diff = fA[i, r] - fAB[i, r]
-                st += diff * diff
+                db = fB[i, r] - fAB[i, r]
+                s1_diff += db * db
+                da = fA[i, r] - fAB[i, r]
+                st += da * da
             end
-            sm = clamp((s1 / N) / V, 0.0, 1.0)
+            sm = clamp((V - 0.5 * s1_diff / N) / V, 0.0, 1.0)
             st_v = clamp((0.5 * st / N) / V, 0.0, 1.0)
             st_v < sm && (st_v = sm)
             main_mat[r, j] = sm
@@ -2300,7 +2301,7 @@ function _fp_variable_importance(factors, ys::Vector{String}, asts::Vector{Any};
     end
     cset = compiled === nothing ? _try_compile_formula_set(factors, asts; marginal_factors = marginal_factors) : compiled
     if cset !== nothing
-        return _fp_variable_importance_compiled(cset, factors, ys, N, Int(seed))
+        return _fp_variable_importance_compiled(cset, factors, ys, max(N, 8192), Int(seed))
     end
     main_mat = zeros(Float64, m, d)
     total_mat = zeros(Float64, m, d)
