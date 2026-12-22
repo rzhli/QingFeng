@@ -29,6 +29,7 @@ mod sample_size;
 mod documents;
 mod file_dialogs;
 mod productivity_dialogs;
+mod bayesopt_platform;
 mod bayesopt_sim;
 mod workspace_tools;
 mod excel_import;

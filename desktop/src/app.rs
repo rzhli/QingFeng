@@ -257,6 +257,9 @@ pub struct Workbench {
     move_to_project: Option<crate::productivity_dialogs::MoveToProjectDialog>,
     help_palette: Option<crate::productivity_dialogs::HelpPaletteDialog>,
     bayesopt_sim: Option<crate::bayesopt_sim::BayesOptSimDialog>,
+    bayesopt_launch: Option<crate::bayesopt_platform::BayesOptLaunchDialog>,
+    bayesopt_platform: Option<crate::bayesopt_platform::BayesOptPlatformWindow>,
+    bo_cand_picker: Option<(crate::files::FilePicker, bool)>,
     find_replace: Option<crate::workspace_tools::FindReplaceDialog>,
     set_title: Option<crate::workspace_tools::SetTitleDialog>,
     starter: Option<crate::workspace_tools::StarterDialog>,
@@ -510,6 +513,9 @@ impl Workbench {
             move_to_project: None,
             help_palette: None,
             bayesopt_sim: None,
+            bayesopt_launch: None,
+            bayesopt_platform: None,
+            bo_cand_picker: None,
             find_replace: None,
             set_title: None,
             starter: None,
@@ -1156,6 +1162,52 @@ impl Workbench {
                                 self.status = format!("Saved {n} model column(s) to data table.");
                             } else if event.op == "fit_model_delete" || event.op == "fit_model_edit_effects" {
                                 self.fit_profilers.reset_for_new_report(self.snapshot.table_generation);
+                            } else if data["dialog"] == "bayesopt_platform" && !data["bo"].is_null() {
+                                self.bayesopt_launch = None;
+                                self.bayesopt_platform = Some(
+                                    crate::bayesopt_platform::BayesOptPlatformWindow::from_payload(data["bo"].clone()),
+                                );
+                            } else if event.op.starts_with("bo_") {
+                                if !data["bo"].is_null() {
+                                    if let Some(win) = &mut self.bayesopt_platform {
+                                        win.update_bo(data["bo"].clone());
+                                        win.status = self.status.clone();
+                                    } else {
+                                        self.bayesopt_platform = Some(
+                                            crate::bayesopt_platform::BayesOptPlatformWindow::from_payload(data["bo"].clone()),
+                                        );
+                                    }
+                                }
+                                if event.op == "bo_profile_update" && !data["profiler"].is_null() {
+                                    if let Some(win) = &mut self.bayesopt_platform {
+                                        win.update_profiler(data["profiler"].clone());
+                                    }
+                                }
+                                if event.op == "bo_export_batch" {
+                                    self.dirty = true;
+                                    let added = data["added_rows"].as_u64().unwrap_or(0);
+                                    let total = data["total_rows"].as_u64().unwrap_or(0);
+                                    let msg = format!("Exported {added} batch run(s) (table now has {total} rows).");
+                                    if let Some(win) = &mut self.bayesopt_platform {
+                                        win.status = msg.clone();
+                                        win.error.clear();
+                                    }
+                                    self.status = msg;
+                                    if data["location"] == "new_table" {
+                                        self.saved_path = None;
+                                        self.show_view(Tab::Data);
+                                    }
+                                } else if event.op == "bo_generate_constrained" && data["created_table"] == true {
+                                    self.saved_path = None;
+                                    self.dirty = true;
+                                    self.show_view(Tab::Data);
+                                } else if event.op == "bo_save_script" {
+                                    self.dirty = true;
+                                    if let Some(win) = &mut self.bayesopt_platform {
+                                        win.status = t("Saved startup script to data table.", "已保存启动脚本到数据表。").into();
+                                        win.error.clear();
+                                    }
+                                }
                             } else if event.op.starts_with("bayesopt_sim_") {
                                 if event.op == "bayesopt_sim_example" || event.op == "bayesopt_sim_reset" {
                                     self.saved_path = None;
@@ -1333,6 +1385,11 @@ impl Workbench {
                         }
                         if event.op.starts_with("easy_doe_") {
                             self.easy_doe.receive_failure(&event.op);
+                        }
+                        if event.op.starts_with("bo_") {
+                            if let Some(win) = &mut self.bayesopt_platform {
+                                win.error = self.error.clone();
+                            }
                         }
                         self.clear_pending();
                         self.after_save = None;
@@ -1671,6 +1728,10 @@ impl Workbench {
         self.modal_view = self.tab;
         if name == "FitModel" {
             self.launch_fit_model("standard_least_squares");
+            return;
+        }
+        if name == "BayesianOptimization" {
+            self.bayesopt_launch = Some(crate::bayesopt_platform::BayesOptLaunchDialog::new(&self.snapshot));
             return;
         }
         let mut roles = BTreeMap::new();
@@ -4661,6 +4722,75 @@ impl Workbench {
                 let (request, open) = dialog.show(ctx, &self.snapshot, self.busy);
                 if open { self.bayesopt_sim = Some(dialog); }
                 if let Some(request) = request { self.submit(request); }
+            }
+            if let Some(mut dialog) = self.bayesopt_launch.take() {
+                let (request, open) = dialog.show(ctx, &self.snapshot, self.busy);
+                if dialog.open_simulator_requested {
+                    self.bayesopt_sim = Some(crate::bayesopt_sim::BayesOptSimDialog::new(&self.snapshot));
+                }
+                if dialog.browse_candidate_requested {
+                    let root = std::env::var_os("QF_ROOT")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+                    let dir = self
+                        .saved_path
+                        .as_deref()
+                        .and_then(|p| std::path::Path::new(p).parent().map(std::path::Path::to_path_buf))
+                        .unwrap_or_else(|| {
+                            if self.prefs.default_directory.is_empty() {
+                                root.join("examples")
+                            } else {
+                                PathBuf::from(&self.prefs.default_directory)
+                            }
+                        });
+                    self.bo_cand_picker = Some((crate::files::FilePicker::new(false, &dir, ""), false));
+                }
+                if open { self.bayesopt_launch = Some(dialog); }
+                if let Some(request) = request { self.submit(request); }
+            }
+            if let Some(mut win) = self.bayesopt_platform.take() {
+                let (request, open) = win.show(ctx, self.busy);
+                if win.browse_candidate_requested {
+                    let root = std::env::var_os("QF_ROOT")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+                    let dir = self
+                        .saved_path
+                        .as_deref()
+                        .and_then(|p| std::path::Path::new(p).parent().map(std::path::Path::to_path_buf))
+                        .unwrap_or_else(|| {
+                            if self.prefs.default_directory.is_empty() {
+                                root.join("examples")
+                            } else {
+                                PathBuf::from(&self.prefs.default_directory)
+                            }
+                        });
+                    self.bo_cand_picker = Some((crate::files::FilePicker::new(false, &dir, ""), true));
+                }
+                if win.open_launch_requested {
+                    self.bayesopt_launch = Some(crate::bayesopt_platform::BayesOptLaunchDialog::new(&self.snapshot));
+                }
+                if win.open_simulator_requested {
+                    self.bayesopt_sim = Some(crate::bayesopt_sim::BayesOptSimDialog::new(&self.snapshot));
+                }
+                if open { self.bayesopt_platform = Some(win); }
+                if let Some(request) = request { self.submit(request); }
+            }
+            if let Some((mut picker, for_platform)) = self.bo_cand_picker.take() {
+                let mut open = true;
+                let chosen = picker.show(ctx, &mut open);
+                if let Some(path) = chosen {
+                    if for_platform {
+                        if let Some(win) = &mut self.bayesopt_platform {
+                            let req = win.set_candidate_path(path);
+                            self.submit(req);
+                        }
+                    } else if let Some(dlg) = &mut self.bayesopt_launch {
+                        dlg.candidate_path = path;
+                    }
+                } else if open {
+                    self.bo_cand_picker = Some((picker, for_platform));
+                }
             }
         }
         if let Some(mut dialog) = self.oc_curve.take() {

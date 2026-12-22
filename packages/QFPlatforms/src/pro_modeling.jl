@@ -229,40 +229,104 @@ function _run(::Val{:FormulaDepot}, dt::DataTable, roles::RoleSpec; options::Abs
 end
 
 function _run(::Val{:BayesianOptimization}, dt::DataTable, roles::RoleSpec; options::AbstractDict = Dict{Symbol,Any}())
-    check_roles!(dt, roles; allow_by = true)
+    check_roles!(dt, roles; allow_by = true, allow_group = true)
     (!isempty(roles.y) && !isempty(roles.x)) ||
-        throw(ArgumentError("Bayesian Optimization requires at least one continuous Y response and at least one continuous X factor."))
-    all(c -> _is_continuous(dt, c), vcat(roles.y, roles.x)) ||
-        throw(ArgumentError("Bayesian Optimization requires continuous numeric X and Y columns."))
+        throw(ArgumentError("Bayesian Optimization requires at least one continuous Y response and at least one X factor."))
+    all(c -> _is_continuous(dt, c), roles.y) ||
+        throw(ArgumentError("Bayesian Optimization requires continuous numeric Y response columns."))
     opts = Dict{Symbol,Any}(Symbol(k) => v for (k, v) in options)
-    bs = Int(get(opts, :batch_size, 1))
-    inf = Symbol(get(opts, :inference, :turing_map))
+    bs = Int(get(opts, :batch_size, 4))
     seed = Int(get(opts, :seed, 42))
+    inf = haskey(opts, :inference) ? Symbol(lowercase(strip(String(opts[:inference])))) : :fast
+    if inf in (:turing_map, :turing_nuts) && all(c -> _is_continuous(dt, c), roles.x)
+        children = ReportNode[]
+        for (suffix, sub) in by_groups(dt, roles.by)
+            res = QFStats.bayesian_optimization_step(sub, roles.y, roles.x;
+                                                       batch_size = bs, inference = inf, seed = seed)
+            exp_t = collect(1.0:length(res.obs_des))
+            best_so_far = Float64[maximum(res.obs_des[1:i]) for i in eachindex(res.obs_des)]
+            plot = PlotNode(PlotSpec(:time_series_plot;
+                data = Dict("t" => exp_t, "y" => res.obs_des, "ft" => exp_t, "fy" => best_so_far),
+                options = Dict("ylabel" => "Observed Joint Desirability",
+                               "title" => "Bayesian Optimization Progress ($(res.backend))")))
+            diag_tab = TableNode(["Response", "LOO RSquare", "Measurement Error (RMSE)", "Nugget"],
+                                 Any[Any[d.y, _val(d.loo_r2), d.meas_error, d.nugget] for d in res.diagnostics])
+            prop_hdr = vcat(["Candidate"], res.xs, ["Pred Desirability", "Std Dev", "Expected Improvement", "Reason Added", "Purpose"])
+            prop_rows = Any[vcat(Any[i], Any[p.x[j] for j in eachindex(res.xs)],
+                                 Any[p.pred_des, p.sd_des, p.ei, p.reason, p.purpose])
+                            for (i, p) in enumerate(res.proposals)]
+            kids = ReportNode[
+                plot,
+                TextNode("Surrogate Backend: $(res.backend)   Observed Runs: $(res.n)   Best Joint Desirability: $(round(res.best_des; digits=4)) (Row $(res.best_row))"),
+                OutlineNode("Diagnostics Summary", diag_tab),
+                OutlineNode("Proposed Next Experiments (Batch Size = $(length(res.proposals)))", TableNode(prop_hdr, prop_rows)),
+            ]
+            isempty(suffix) ? append!(children, kids) : push!(children, OutlineNode("Bayesian Optimization " * suffix, kids))
+        end
+        return AnalysisReport(:BayesianOptimization, Dict(:Y => roles.y, :X => roles.x, :By => roles.by),
+                              OutlineNode("Bayesian Optimization", children);
+                              script = [string("Bayesian Optimization( ", join(roles_script(roles), ", "), ", Batch Size( $bs ) );")])
+    end
+    min_r2 = Float64(get(opts, :min_r2, 0.25))
+    cand_size = Int(get(opts, :candidate_size, 2500))
+    cont_k = get(opts, :cont_kernel, :matern52)
+    nom_k = get(opts, :nom_kernel, :equal)
+    ord_k = get(opts, :ord_kernel, :equal)
+    auto_b = Bool(get(opts, :auto_batch, true))
+    inc_nc = Bool(get(opts, :include_nonconforming, false))
+    ucb_eta = Float64(get(opts, :ucb_eta, 1.96))
+    cand_tbl = get(opts, :candidate_table, nothing)
+    cand_src = String(get(opts, :candidate_source, "generated"))
+    iter_col = !isempty(roles.group) ? roles.group[1] : (has_column(dt, "Iteration") ? :Iteration : nothing)
+
     children = ReportNode[]
+    last_script = String[]
     for (suffix, sub) in by_groups(dt, roles.by)
-        res = QFStats.bayesian_optimization_step(sub, roles.y, roles.x;
-                                                   batch_size = bs, inference = inf, seed = seed)
-        exp_t = collect(1.0:length(res.obs_des))
-        best_so_far = Float64[maximum(res.obs_des[1:i]) for i in eachindex(res.obs_des)]
+        res = QFStats.bayesian_optimization_analyze(sub, roles.y, roles.x;
+            iteration_col = iter_col, cont_kernel = cont_k, nom_kernel = nom_k, ord_kernel = ord_k,
+            auto_batch = auto_b, batch_size = bs, min_r2 = min_r2, candidate_size = cand_size,
+            include_nonconforming = inc_nc, ucb_eta = ucb_eta,
+            candidate_table = cand_tbl, candidate_source = cand_src, seed = seed)
+        exp_t = collect(1.0:length(res.obs_desirability))
+        best_so_far = Float64[maximum(res.obs_desirability[1:i]) for i in eachindex(res.obs_desirability)]
         plot = PlotNode(PlotSpec(:time_series_plot;
-            data = Dict("t" => exp_t, "y" => res.obs_des, "ft" => exp_t, "fy" => best_so_far),
+            data = Dict("t" => exp_t, "y" => res.obs_desirability, "ft" => exp_t, "fy" => best_so_far),
             options = Dict("ylabel" => "Observed Joint Desirability",
-                           "title" => "Bayesian Optimization Progress ($(res.backend))")))
-        diag_tab = TableNode(["Response", "LOO RSquare", "Measurement Error (RMSE)", "Nugget"],
-                             Any[Any[d.y, _val(d.loo_r2), d.meas_error, d.nugget] for d in res.diagnostics])
-        prop_hdr = vcat(["Candidate"], res.xs, ["Pred Desirability", "Std Dev", "Expected Improvement", "Reason Added", "Purpose"])
-        prop_rows = Any[vcat(Any[i], Any[p.x[j] for j in eachindex(res.xs)],
-                             Any[p.pred_des, p.sd_des, p.ei, p.reason, p.purpose])
-                        for (i, p) in enumerate(res.proposals)]
+                           "title" => "Bayesian Optimization Progress ($(res.phase))")))
+        diag_tab = TableNode(["Response", "Goal", "LOO RSquare", "LOO RMSE", "Nugget", "Residual Var", "Intercept"],
+                             Any[Any[String(m.response), String(res.responses[i].goal),
+                                     _val(m.loo_r2), m.loo_rmse, m.nugget, m.sigma2, m.intercept]
+                                 for (i, m) in enumerate(res.models)])
+        x_names = String[String(f.name) for f in res.factors]
+        prop_hdr = vcat(["Run"], x_names, ["Bayesian Desirability", "Desirability Std Dev",
+                                           "Expected Improvement", "UCB", "Reason Added"])
+        prop_rows = Any[vcat(Any[bi],
+                             Any[res.candidates.raw_values[j][idx] for j in eachindex(res.factors)],
+                             Any[res.candidates.bayes_desirability[idx],
+                                 res.candidates.bayes_desirability_sd[idx],
+                                 res.candidates.expected_improvement[idx],
+                                 res.candidates.ucb[idx],
+                                 res.selected_reasons[bi]])
+                        for (bi, idx) in enumerate(res.selected_indices)]
         kids = ReportNode[
             plot,
-            TextNode("Surrogate Backend: $(res.backend)   Observed Runs: $(res.n)   Best Joint Desirability: $(round(res.best_des; digits=4)) (Row $(res.best_row))"),
-            OutlineNode("Diagnostics Summary", diag_tab),
-            OutlineNode("Proposed Next Experiments (Batch Size = $(length(res.proposals)))", TableNode(prop_hdr, prop_rows)),
+            TextNode("Phase: $(res.phase)   Observed Runs: $(length(res.train_rows))   Best Joint Desirability: $(round(res.best_obs_desirability; digits=4)) (Row $(res.best_train_row))   Candidates: $(size(res.candidates.X_cand, 2)) ($(count(res.candidates.conforms)) conforming)"),
+            OutlineNode("Model Diagnostics Summary", diag_tab),
+            OutlineNode("Current Batch (Size = $(length(res.selected_indices)))", TableNode(prop_hdr, prop_rows)),
         ]
+        for m in res.models
+            m_tab = TableNode(["Factor", "Type", "Theta", "Main Effect", "Total Sensitivity"],
+                              Any[Any[String(res.factors[j].name), String(res.factors[j].kind),
+                                      m.theta[j], m.main_effects[j], m.total_sensitivities[j]]
+                                  for j in eachindex(res.factors)])
+            push!(kids, OutlineNode("Response Model: $(m.response)", m_tab))
+        end
         isempty(suffix) ? append!(children, kids) : push!(children, OutlineNode("Bayesian Optimization " * suffix, kids))
+        last_script = [QFStats.bo_startup_script(res; iteration_col = iter_col, batch_size = bs,
+                                                  candidate_size = cand_size,
+                                                  candidate_path = cand_src == "generated" ? "" : cand_src)]
     end
     return AnalysisReport(:BayesianOptimization, Dict(:Y => roles.y, :X => roles.x, :By => roles.by),
                           OutlineNode("Bayesian Optimization", children);
-                          script = [string("Bayesian Optimization( ", join(roles_script(roles), ", "), ", Batch Size( $bs ) );")])
+                          script = isempty(last_script) ? [string("Bayesian Optimization( ", join(roles_script(roles), ", "), " );")] : last_script)
 end

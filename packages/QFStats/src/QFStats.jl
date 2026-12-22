@@ -58,6 +58,7 @@ include("partition.jl")
 include("profiler.jl")
 include("advanced.jl")
 include("predictive.jl")
+include("bayesian_optimization.jl")
 include("pro_modeling.jl")
 include("pro_specialized.jl")
 
@@ -148,6 +149,12 @@ export DescriptiveResult, describe_numeric,
        ts_acf_pacf, fit_curve_models, fit_nonlinear_models, model_comparison_metrics,
        bootstrap_forest_fit, boosted_tree_fit, knn_fit, svm_fit, make_validation_column!,
        bayesian_optimization_step,
+       BOFactorSpec, BOResponseSpec, BOLinearConstraint, HeterogeneousGPModel,
+       BOCandidateScores, BOAnalysisResult,
+       random_linearly_constrained_uniform, fit_bo_gp, bo_gp_predict, bo_gp_predict_batch!,
+       generate_bo_candidate_set, score_bo_candidates, bo_select_next_candidate,
+       bo_autoselect_batch, bayesian_optimization_analyze,
+       bo_profile_evaluate, bo_startup_script, bo_export_batch!,
        functional_pca_fit, sem_fit, reliability_block_diagram, repairable_systems_sim, uplift_fit,
        marker_statistics, marker_simulation, marker_relatedness, marker_admixture,
        marker_imputation, life_sciences_normalize, distance_matrix_compute

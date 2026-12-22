@@ -84,3 +84,37 @@ This directory contains self-contained `.qf` (Arrow IPC) example data tables wit
 7. **Reproduce Table S3 (WITH Outliers + `Log[Lactate]`)**: Click **`Data Filter:  - Validation`**, then run **`Fit Group: WITH outliers`** to observe how early-phase conditions (`T1`, `DO1`) dictate lactate accumulation and why removing bioreactors `#1, #17, #30` improves Viability `R²` from `0.766` to `0.948`.
 8. **Compare Against Static Reference Profiler (Table S6 & Fig. 3) / 与静态参考刻画器对比**: Restore **`Data Filter:  -1, -17, -30 (Outliers) , -Validation`** and run **`Profiler: Static`** or **`Profiler: Static, APG + Titer`** (alongside **`Profiler: Phase_dependent, APG + Titer`**) to compare Static vs Phase-Dependent Profiler optima and Variable Importance.
 
+
+---
+
+## 3. `lnp-formulation-bo.qf` — Lipid Nanoparticle (LNP) Mixture Bayesian Optimization
+
+- **Design / 实验设计**: 4-run D-Optimal starting design combining **4 bounded mixture components** (`PE Glylated Lipid ∈ [0.01, 0.05]`, `Helper Lipid / Ionizable Lipid / Structural Lipid ∈ [0.10, 0.60]`, $\sum x_i = 1.0$), **1 categorical factor** (`Ionizable Lipid Type ∈ {H101, H102, H103}`), and **2 continuous process factors** (`Lipid Nitrogen / Nucleic Phosphate Ratio ∈ [6, 14]`, `Total Flow Rate ∈ [1, 6]`).
+- **Responses / 响应目标**:
+  - `Potency`: **Match Target** (`92.5 / 95.0 / 97.5`, importance `0.5`)
+  - `Particle Size`: **Match Target** (`100 / 110 / 120`, importance `0.5`)
+
+### Guided Walkthrough / 推荐操作步骤
+
+1. Open `examples/lnp-formulation-bo.qf` from **Home → Sample Data** or **File → Open**.
+2. Click the embedded **`Bayes Opt Start Up Script for Next Batch`** script (or open **Analyze → Predictive Modeling → Bayesian Optimization** manually).
+3. Inspect the **Batch Selection** tab: QingFeng automatically detects the mixture constraint (`PE Glylated Lipid + Helper Lipid + Ionizable Lipid + Structural Lipid = 1.0`), generates 5,000 feasible candidate formulations via the Hit-and-Run sampler, fits heterogeneous Matérn 5/2 + Equal-Correlations Gaussian Process surrogates, and selects a 4-run **Space Filling (MaxPro)** batch respecting all mixture bounds and sum = 1.0.
+4. Click **`Append Batch to Table`** (with `Save Startup Script` checked) to append Iteration 1 runs directly to the table; after entering measured responses, re-run **`Bayes Opt Start Up Script for Next Batch`** to progress seamlessly through `Space Filling → Refine Model → Confirm & Challenge`.
+
+---
+
+## 4. `polymer-formulation-bo.qf` & `polymer-formulation-candidates.qf` — Multi-Mixture Cardinality-Constrained Polymer Bayesian Optimization
+
+- **Source / 文献背景**: Multi-task polyester property benchmark adapted from O. Queen et al., *"Polymer graph neural networks for multitask property learning"*, *npj Computational Materials* **9**:90 (2023), `DOI: 10.1038/s41524-023-01034-3`.
+- **Design / 实验设计**: 45 historical polymer runs over **14 heterogeneous factors**:
+  - **Categorical**: `Reactor` (`Kettle`, `Rig`)
+  - **Continuous**: `AN ∈ [0.5, 15.0]`, `OHN ∈ [1.3, 62.0]`
+  - **Acid Mixture Group (Cardinality 1–2 of 5)**: `%SA + %ADP + %1,4-CHDA + %IPA + %TPA = 100%`
+  - **Glycol Mixture Group (Cardinality 1–3 of 6)**: `%NPG + %1,4-CHDM + %1,3-CHDM + %TMCD + %TMP + %MPD = 100%`
+- **Responses / 响应目标**: `IV` (Match Target `0.40`), `Tg` (Maximize `> 120`), `Mn (PS)` (Maximize `> 25,000`), `Mw (PS)` (Maximize `> 250,000`).
+
+### Guided Walkthrough / 推荐操作步骤
+
+1. Open `examples/polymer-formulation-bo.qf` and click **`Bayes Opt Start Up Script for Next Batch`** — QingFeng automatically loads the sibling 5,000-point feasible candidate set (`examples/polymer-formulation-candidates.qf`), fits 4 heterogeneous GP models (all LOO $R^2 > 0.60$), enters **`Phase: Refine Model`**, and proposes a 2-run batch (`Max Expected Improvement` + `Max Bayesian Desirability Std Dev`).
+2. Explore the **Bayesian Optimization Batch Customizer**: switch between all 6 acquisition criteria (`Expected Improvement`, `Bayesian Desirability`, `Bayesian Desirability Std Dev`, `Upper Confidence Bound`, `Multimodel Prediction Variance`, `MaxPro Space Filling`), click candidate points on the interactive tradeoff scatter plot to add them to the batch, or open **Generate Constrained (Hit-and-Run)...** to synthesize a fresh linearly & cardinality constrained candidate set.
+3. Switch to **Current Model** to inspect the optimization progress curve, replicate variability warnings, diagnostics table, and interactive GP **Prediction Profiler** (with 95% confidence bands and `Maximize Desirability`), and switch to individual **Response** tabs to inspect LOO Actual vs Predicted plots and factor sensitivities.

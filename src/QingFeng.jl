@@ -1301,6 +1301,7 @@ append!(_DESKTOP_PREFIX_HANDLERS, Pair{String,Function}[
     "table_op_"        => _desktop_tables,
     "classical_doe_"   => _desktop_classical_doe,
     "bayesopt_sim_"    => _desktop_bayesopt,
+    "bo_"              => _desktop_bo_platform,
     "doc_"             => _desktop_documents,
     "db_conn_"         => _desktop_db_connector,
 ])

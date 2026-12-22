@@ -1684,6 +1684,101 @@ function _cmd_process_capability(env::ScriptEnv, raw)
     return (platform = :ProcessCapability, roles = RoleSpec(y = ys, by = bys, freq = freqs), kwargs = kw)
 end
 
+function _cmd_bayesian_optimization(env::ScriptEnv, raw)
+    ys = Symbol[]
+    xs = Symbol[]
+    bys = Symbol[]
+    iters = Symbol[]
+    opts = Dict{Symbol,Any}()
+
+    function extract_cand_path(expr)
+        expr isa Expr || return nothing
+        if expr.head === :call
+            h = expr.args[1]
+            if h === :open && length(expr.args) >= 2 && expr.args[2] isa AbstractString
+                return String(expr.args[2])
+            end
+            for a in expr.args[2:end]
+                p = extract_cand_path(a)
+                p !== nothing && return p
+            end
+        end
+        return nothing
+    end
+
+    for c in raw
+        h = _chead(c)
+        if h === :y
+            append!(ys, _role_cols(c))
+        elseif h === :x
+            append!(xs, _role_cols(c))
+        elseif h === :by
+            append!(bys, _role_cols(c))
+        elseif h === :iteration
+            append!(iters, _role_cols(c))
+        elseif h === :continuouscorrelationtype
+            opts[:cont_kernel] = _string(_cargs(c)[1])
+        elseif h === :nominalcorrelationtype
+            opts[:nom_kernel] = _string(_cargs(c)[1])
+        elseif h === :ordinalcorrelationtype
+            opts[:ord_kernel] = _string(_cargs(c)[1])
+        elseif h === :automaticallygenerateabatch
+            opts[:auto_batch] = _flag(c)
+        elseif h === :automaticbatchsize || h === :batchsize
+            opts[:batch_size] = _int(_cargs(c)[1])
+        elseif h === :minimumrsquare
+            opts[:min_r2] = _number(_cargs(c)[1])
+        elseif h === :candidatesetsize
+            opts[:candidate_size] = _int(_cargs(c)[1])
+        elseif h === :includerunsthatdonotconformtoconstraints
+            opts[:include_nonconforming] = _flag(c)
+        elseif h === :candidatesetpath
+            opts[:candidate_path] = _string(_cargs(c)[1])
+        elseif h === :generatecandidateset
+            for s in _cargs(c)
+                sh = _chead(s)
+                sh === :candidatesetsize && (opts[:candidate_size] = _int(_cargs(s)[1]))
+                sh === :includerunsthatdonotconformtoconstraints && (opts[:include_nonconforming] = _flag(s))
+            end
+        elseif h === :autoselectbatch
+            for s in _cargs(c)
+                sh = _chead(s)
+                sh === :batchsize && (opts[:batch_size] = _int(_cargs(s)[1]))
+                sh === :minimumrsquare && (opts[:min_r2] = _number(_cargs(s)[1]))
+            end
+        elseif h === :batchselection
+            p = extract_cand_path(c)
+            p !== nothing && (opts[:candidate_path] = p)
+        elseif h in (:settab, :responsemodeltab, :ucbeta)
+            h === :ucbeta && (opts[:ucb_eta] = _number(_cargs(c)[1]))
+        else
+            throw(_unsupported("Bayesian Optimization", c))
+        end
+    end
+    # Resolve candidate_path if it exists on disk (or beside the current table)
+    if haskey(opts, :candidate_path)
+        raw_p = String(opts[:candidate_path])
+        resolved = isfile(raw_p) ? raw_p : nothing
+        if resolved === nothing && env.table !== nothing
+            src = get(env.table.metadata, "source_path", nothing)
+            if src isa AbstractString && !isempty(src)
+                cand_rel = joinpath(dirname(src), basename(replace(raw_p, '\\' => '/')))
+                isfile(cand_rel) && (resolved = cand_rel)
+            end
+        end
+        if resolved !== nothing
+            opts[:candidate_table] = endswith(lowercase(resolved), ".qf") ?
+                QFData.load_table(resolved) : QFData.read_table(resolved)
+            opts[:candidate_source] = resolved
+        end
+    end
+    kw = Dict{Symbol,Any}()
+    isempty(opts) || (kw[:options] = opts)
+    return (platform = :BayesianOptimization,
+            roles = RoleSpec(y = ys, x = xs, group = iters, by = bys),
+            kwargs = kw)
+end
+
 # Dispatch table -------------------------------------------------------------------------
 
 const _COMMANDS = Dict{Symbol,Function}(
@@ -1712,4 +1807,5 @@ const _COMMANDS = Dict{Symbol,Function}(
     :reliabilitygrowth => _cmd_reliability_growth,
     :degradation => _cmd_degradation,
     :reliabilityforecast => _cmd_reliability_forecast,
+    :bayesianoptimization => _cmd_bayesian_optimization,
     :doe => _cmd_doe)

@@ -26,6 +26,9 @@ const _DESKTOP_OPERATIONS = Set((
     "table_op_inspect", "table_op_run",
     "classical_doe_choices", "classical_doe_preview", "classical_doe_table",
     "bayesopt_sim_example", "bayesopt_sim_run", "bayesopt_sim_reset", "bayesopt_sim_multirun", "bayesopt_sim_compare",
+    "bo_launch", "bo_autoselect", "bo_custom_add", "bo_batch_remove", "bo_batch_clear",
+    "bo_sort_candidates", "bo_load_candidates", "bo_generate_constrained",
+    "bo_profile_update", "bo_export_batch", "bo_save_script",
     "doc_journal", "doc_notebook", "doc_workflow", "doc_project", "doc_app", "doc_addin",
     "db_conn_tables", "db_conn_open", "db_conn_save",
     "delete_columns", "cycle_modeling_type", "run_table_script", "run_script",
@@ -753,6 +756,9 @@ function _op_run_table_script(request::DesktopObject, ::String)
         end
     end
     src = table.table_scripts[index].source
+    if occursin(r"^\s*Bayesian\s*Optimization\s*\("i, src)
+        return _bo_launch_from_script(table, src)
+    end
     bump = !_desktop_is_cacheable_analysis_script(src)
     return _desktop_mutate(() -> _desktop_run_script(src); bump_data_version = bump)
 end
@@ -987,6 +993,7 @@ function desktop_dispatch(request)
                 operation == "data_filter" ? "Data Filter: $(value["matched_count"]) of $(value["total_rows"]) row(s) match; $(value["changed_count"]) row state(s) changed." :
                 startswith(operation, "evaluate_design_") ? "Evaluate Design ready." :
                 startswith(operation, "fit_model_") ? "Fit Model ready." :
+                startswith(operation, "bo_") ? "Bayesian Optimization ready." :
                 operation == "excel_import_run" ? "Imported $(value["imported_rows"]) rows and $(value["imported_columns"]) columns." :
                 startswith(operation, "excel_import_") ? "Excel import preview ready." :
                 get(value, "dialog", nothing) == "custom_design" ? "Restored Custom Design dialog." :
@@ -998,7 +1005,7 @@ function desktop_dispatch(request)
                 "message" => message)
             # Width scans do not change the page, row states or report. Avoid
             # retransmitting the whole visible table for each column batch.
-            operation in ("column_width_values", "table_filter", "table_summary", "row_statistics_preview", "formula_source", "formula_preview", "fit_model_profile", "fit_model_optimize", "fit_model_compare_opt", "fit_model_validation", "render_report_plots") ||
+            operation in ("column_width_values", "table_filter", "table_summary", "row_statistics_preview", "formula_source", "formula_preview", "fit_model_profile", "fit_model_optimize", "fit_model_compare_opt", "fit_model_validation", "render_report_plots", "bo_autoselect", "bo_custom_add", "bo_batch_remove", "bo_batch_clear", "bo_sort_candidates", "bo_profile_update") ||
                 (operation == "data_filter" && get(parsed, "action", "read") == "read") ||
                 (operation == "row_editor" && !value["changed"]) || (response["snapshot"] = _desktop_snapshot())
             value isa AbstractDict && (response["data"] = value)
