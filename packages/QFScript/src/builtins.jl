@@ -219,3 +219,49 @@ _register_script!("Open") do env, vals
         throw(ArgumentError("Sample-data path variables are not translated yet."))
     return read_table(String(path))
 end
+
+_register_script!("Random Linearly Constrained Uniform") do _, vals
+    length(vals) >= 8 || throw(ArgumentError(
+        "Random Linearly Constrained Uniform requires at least 8 arguments: (n, A, b, L, U, neq, nle, nge, [warmup, stride, tol, G, LC, UC])."))
+    n_pts = round(Int, Float64(vals[1]))
+    raw_A = vals[2]
+    A = raw_A isa AbstractMatrix ? Matrix{Float64}(raw_A) :
+        raw_A isa AbstractVector ? reshape(Float64.(raw_A), 1, :) :
+        throw(ArgumentError("Constraint matrix A must be a numeric matrix."))
+    b = Float64.(vec(vals[3]))
+    L = Float64.(vec(vals[4]))
+    U = Float64.(vec(vals[5]))
+    neq = round(Int, Float64(vals[6]))
+    nle = round(Int, Float64(vals[7]))
+    nge = round(Int, Float64(vals[8]))
+    warmup = length(vals) >= 9 && vals[9] isa Real ? round(Int, Float64(vals[9])) : 200
+    stride = length(vals) >= 10 && vals[10] isa Real ? round(Int, Float64(vals[10])) : 25
+    tol = length(vals) >= 11 && vals[11] isa Real ? Float64(vals[11]) : 1e-8
+    G = length(vals) >= 12 && vals[12] isa AbstractArray ? Int[round(Int, Float64(v)) for v in vec(vals[12])] : Int[]
+    LC = length(vals) >= 13 && vals[13] isa AbstractArray ? Int[round(Int, Float64(v)) for v in vec(vals[13])] : Int[]
+    UC = length(vals) >= 14 && vals[14] isa AbstractArray ? Int[round(Int, Float64(v)) for v in vec(vals[14])] : Int[]
+    return QFStats.random_linearly_constrained_uniform(
+        n_pts, A, b, L, U, neq, nle, nge;
+        warmup = warmup, stride = stride, tol = tol,
+        groups = G, lower_card = LC, upper_card = UC)
+end
+
+_register_script!("Transpose") do _, vals
+    length(vals) == 1 || throw(ArgumentError("Transpose expects one matrix or vector."))
+    x = vals[1]
+    x isa AbstractMatrix && return Matrix(transpose(x))
+    x isa AbstractVector && return reshape(Float64.(x), 1, :)
+    return x
+end
+
+_register_script!("As Table") do env, vals
+    length(vals) >= 1 || throw(ArgumentError("As Table expects a matrix or vector."))
+    x = vals[1]
+    M = x isa AbstractMatrix ? x :
+        x isa AbstractVector ? reshape(x, :, 1) :
+        throw(ArgumentError("As Table expects a numeric matrix or vector."))
+    cols = Column[Column("Col$j", Float64[Float64(M[i, j]) for i in axes(M, 1)]) for j in axes(M, 2)]
+    dt = DataTable("Untitled"; columns = cols)
+    env.table = dt
+    return dt
+end

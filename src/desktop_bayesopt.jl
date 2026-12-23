@@ -418,12 +418,42 @@ mutable struct _BOSessionState
     res::QFStats.BOAnalysisResult
     selected_indices::Vector{Int}
     selected_reasons::Vector{String}
+    custom_points::Dict{Int,Vector{Any}}
+    next_custom_id::Int
     iteration_col::Union{Nothing,Symbol}
     batch_size::Int
     candidate_size::Int
     candidate_path::String
     sort_by::String
     sort_desc::Bool
+end
+
+function _bo_batch_matrix(st::_BOSessionState)
+    res = st.res
+    d = length(res.factors)
+    b = length(st.selected_indices)
+    X_batch = Matrix{Float64}(undef, d, b)
+    for (bi, c) in enumerate(st.selected_indices)
+        if c > 0
+            @views X_batch[:, bi] .= res.candidates.X_cand[:, c]
+        else
+            rv = get(st.custom_points, c, nothing)
+            if rv !== nothing
+                for j in 1:d
+                    X_batch[j, bi] = QFStats._bo_encode_value(res.factors[j], rv[j])
+                end
+            else
+                @views X_batch[:, bi] .= 0.5
+            end
+        end
+    end
+    return X_batch
+end
+
+function _bo_sync_augmented_scores!(st::_BOSessionState)
+    X_b = _bo_batch_matrix(st)
+    QFStats.bo_rescore_candidates_augmented!(st.res, X_b; ucb_eta = st.res.ucb_eta)
+    return X_b
 end
 
 const _BO_PLATFORM_SESSIONS = Ref{Dict{String,_BOSessionState}}(Dict{String,_BOSessionState}())
@@ -563,14 +593,43 @@ function _bo_candidate_page_and_scatter(st::_BOSessionState; limit::Int = 200)
     return cand_rows, scatter_pts
 end
 
+function _bo_batch_row_dict(st::_BOSessionState, c::Int, reason::String)
+    res = st.res
+    c > 0 && return _bo_candidate_row_dict(res, c; reason = reason)
+    d = length(res.factors)
+    M = length(res.responses)
+    rv = get(st.custom_points, c, Any[0.0 for _ in 1:d])
+    x_enc = Float64[QFStats._bo_encode_value(res.factors[j], rv[j]) for j in 1:d]
+    empty_b = zeros(Float64, d, 0)
+    augs0 = [QFStats.bo_augmented_state(res.models[k], empty_b) for k in 1:M]
+    pt = QFStats.bo_point_acquisitions(res, augs0, x_enc, empty_b; ucb_eta = res.ucb_eta)
+    x_vals = Any[v isa Real ? _bo_num_or_zero(v) : string(v) for v in rv]
+    return Dict{String,Any}(
+        "cand_idx" => c,
+        "x" => x_vals,
+        "pred_means" => Float64[_bo_num_or_zero(v) for v in pt.means],
+        "pred_sds" => Float64[_bo_num_or_zero(v) for v in pt.sds],
+        "bayes_desirability" => _bo_num_or_zero(pt.bayes_des),
+        "bayes_desirability_sd" => _bo_num_or_zero(pt.bayes_des_sd),
+        "expected_improvement" => _bo_num_or_zero(pt.ei),
+        "ucb" => _bo_num_or_zero(pt.ucb),
+        "multimodel_var" => _bo_num_or_zero(pt.multimodel_sd),
+        "maxpro_score" => _bo_num_or_zero(pt.maxpro),
+        "used" => false,
+        "conforms" => true,
+        "reason" => reason,
+    )
+end
+
 function _bo_serialize_state(st::_BOSessionState; include_profiler::Bool = true,
+                             include_customizer_profiler::Bool = false,
                              profiler_settings::Dict{String,Any} = Dict{String,Any}())
     res = st.res
     cand = res.candidates
     m = size(cand.X_cand, 2)
     cand_rows, scatter_pts = _bo_candidate_page_and_scatter(st)
     batch_rows = Dict{String,Any}[
-        _bo_candidate_row_dict(res, c; reason = i <= length(st.selected_reasons) ? st.selected_reasons[i] : "Custom Selection")
+        _bo_batch_row_dict(st, c, i <= length(st.selected_reasons) ? st.selected_reasons[i] : "Custom Selection")
         for (i, c) in enumerate(st.selected_indices)
     ]
 
@@ -649,6 +708,11 @@ function _bo_serialize_state(st::_BOSessionState; include_profiler::Bool = true,
     if include_profiler
         out["profiler"] = QFStats.bo_profile_evaluate(res, profiler_settings; n_grid = 25)
     end
+    if include_customizer_profiler
+        X_b = _bo_batch_matrix(st)
+        out["customizer_profiler"] = QFStats.bo_customizer_profile_evaluate(res, profiler_settings, X_b;
+                                                                            n_grid = 19, ucb_eta = res.ucb_eta)
+    end
     return out
 end
 
@@ -717,9 +781,11 @@ function _bo_launch_from_script(table::DataTable, src::String)
     _BO_SESSION_SEQ[] += 1
     bo_id = "bo_$(_BO_SESSION_SEQ[])"
     st = _BOSessionState(bo_id, table.name, res, copy(res.selected_indices), copy(res.selected_reasons),
+                         Dict{Int,Vector{Any}}(), -1,
                          iter_col, bs, cand_size, cand_path, "expected_improvement", true)
+    !isempty(st.selected_indices) && _bo_sync_augmented_scores!(st)
     _BO_PLATFORM_SESSIONS[][bo_id] = st
-    return Dict{String,Any}("dialog" => "bayesopt_platform", "bo" => _bo_serialize_state(st))
+    return Dict{String,Any}("dialog" => "bayesopt_platform", "bo" => _bo_serialize_state(st; include_customizer_profiler = true))
 end
 
 function _desktop_bo_platform(request::DesktopObject, operation::String)
@@ -752,9 +818,11 @@ function _desktop_bo_platform(request::DesktopObject, operation::String)
         _BO_SESSION_SEQ[] += 1
         bo_id = "bo_$(_BO_SESSION_SEQ[])"
         st = _BOSessionState(bo_id, table.name, res, copy(res.selected_indices), copy(res.selected_reasons),
+                             Dict{Int,Vector{Any}}(), -1,
                              iter_col, bs, cand_size, resolved_path, "expected_improvement", true)
+        !isempty(st.selected_indices) && _bo_sync_augmented_scores!(st)
         _BO_PLATFORM_SESSIONS[][bo_id] = st
-        return Dict{String,Any}("dialog" => "bayesopt_platform", "bo" => _bo_serialize_state(st))
+        return Dict{String,Any}("dialog" => "bayesopt_platform", "bo" => _bo_serialize_state(st; include_customizer_profiler = true))
 
     elseif operation == "bo_autoselect"
         st = _bo_require_session(request)
@@ -762,20 +830,29 @@ function _desktop_bo_platform(request::DesktopObject, operation::String)
         min_r2 = _doe_number(request, "min_r2"; default = st.res.min_r2)
         inc_nc = _desktop_boolean(request, "include_nonconforming"; default = st.res.include_nonconforming)
         ucb_eta = _doe_number(request, "ucb_eta"; default = st.res.ucb_eta)
+        aug_str = lowercase(strip(_desktop_string(request, "augmentation_method"; default = "auto")))
+        aug_sym = occursin("space", aug_str) ? :space_filling :
+                  occursin("refine", aug_str) ? :refine_model :
+                  occursin("confirm", aug_str) ? :confirm_challenge : :auto
         res = st.res
+        # Reset candidate scores to unaugmented training baseline before autoselecting fresh batch
+        empty_b = zeros(Float64, length(res.factors), 0)
+        QFStats.bo_rescore_candidates_augmented!(res, empty_b; ucb_eta = ucb_eta)
         X_train = res.models[1].X_train
         phase, chosen, reasons = QFStats.bo_autoselect_batch(
             res.models, res.candidates, X_train, res.factors, res.best_obs_desirability, bs;
-            min_r2 = min_r2, include_nonconforming = inc_nc, ucb_eta = ucb_eta)
+            min_r2 = min_r2, augmentation_method = aug_sym, include_nonconforming = inc_nc, ucb_eta = ucb_eta)
         st.batch_size = bs
         st.selected_indices = chosen
         st.selected_reasons = reasons
+        empty!(st.custom_points)
         st.res = QFStats.BOAnalysisResult(
             res.responses, res.factors, res.constraints, res.train_rows, res.train_iterations,
             res.obs_desirability, res.best_obs_desirability, res.best_train_row, res.models,
             res.candidates, res.candidate_source, chosen, reasons, phase,
             min_r2, ucb_eta, res.cont_kernel, res.nom_kernel, res.ord_kernel, inc_nc, res.seed)
-        return Dict{String,Any}("bo" => _bo_serialize_state(st; include_profiler = false))
+        _bo_sync_augmented_scores!(st)
+        return Dict{String,Any}("bo" => _bo_serialize_state(st; include_profiler = false, include_customizer_profiler = true))
 
     elseif operation == "bo_custom_add"
         st = _bo_require_session(request)
@@ -791,28 +868,54 @@ function _desktop_bo_platform(request::DesktopObject, operation::String)
         else
             crit = _desktop_string(request, "criterion"; default = "Expected Improvement")
             X_train = res.models[1].X_train
-            c = QFStats.bo_select_next_candidate(res.candidates, X_train, res.factors, crit, st.selected_indices;
+            cand_only = Int[i for i in st.selected_indices if i > 0]
+            c = QFStats.bo_select_next_candidate(res.candidates, X_train, res.factors, crit, cand_only;
                                                  include_nonconforming = inc_nc, ucb_eta = ucb_eta)
             c == 0 && throw(ArgumentError("No remaining eligible candidate points available."))
             push!(st.selected_indices, c)
             push!(st.selected_reasons, "Custom: $crit")
         end
-        return Dict{String,Any}("bo" => _bo_serialize_state(st; include_profiler = false))
+        _bo_sync_augmented_scores!(st)
+        return Dict{String,Any}("bo" => _bo_serialize_state(st; include_profiler = false, include_customizer_profiler = true))
+
+    elseif operation == "bo_add_profiler_point"
+        st = _bo_require_session(request)
+        res = st.res
+        raw_s = get(request, "settings", Dict{String,Any}())
+        raw_s isa AbstractDict || throw(ArgumentError("'settings' must be a dictionary of factor values."))
+        rv = Vector{Any}(undef, length(res.factors))
+        for (j, f) in enumerate(res.factors)
+            v = get(raw_s, String(f.name), nothing)
+            v === nothing && throw(ArgumentError("Missing setting for factor '$(f.name)'."))
+            rv[j] = (f.kind === :continuous || f.kind === :mixture) ? Float64(v) : string(v)
+        end
+        cid = st.next_custom_id
+        st.next_custom_id -= 1
+        st.custom_points[cid] = rv
+        push!(st.selected_indices, cid)
+        push!(st.selected_reasons, _desktop_string(request, "reason"; default = "Profiler Custom Point"))
+        _bo_sync_augmented_scores!(st)
+        return Dict{String,Any}("bo" => _bo_serialize_state(st; include_profiler = false, include_customizer_profiler = true))
 
     elseif operation == "bo_batch_remove"
         st = _bo_require_session(request)
         pos = _desktop_integer(request, "index"; min = 1, max = max(1, length(st.selected_indices)))
         if 1 <= pos <= length(st.selected_indices)
+            cid = st.selected_indices[pos]
             deleteat!(st.selected_indices, pos)
             pos <= length(st.selected_reasons) && deleteat!(st.selected_reasons, pos)
+            cid < 0 && delete!(st.custom_points, cid)
         end
-        return Dict{String,Any}("bo" => _bo_serialize_state(st; include_profiler = false))
+        _bo_sync_augmented_scores!(st)
+        return Dict{String,Any}("bo" => _bo_serialize_state(st; include_profiler = false, include_customizer_profiler = true))
 
     elseif operation == "bo_batch_clear"
         st = _bo_require_session(request)
         empty!(st.selected_indices)
         empty!(st.selected_reasons)
-        return Dict{String,Any}("bo" => _bo_serialize_state(st; include_profiler = false))
+        empty!(st.custom_points)
+        _bo_sync_augmented_scores!(st)
+        return Dict{String,Any}("bo" => _bo_serialize_state(st; include_profiler = false, include_customizer_profiler = true))
 
     elseif operation == "bo_sort_candidates"
         st = _bo_require_session(request)
@@ -954,18 +1057,75 @@ function _desktop_bo_platform(request::DesktopObject, operation::String)
         prof = QFStats.bo_profile_evaluate(res, settings; n_grid = 25)
         return Dict{String,Any}("bo_id" => st.id, "profiler" => prof)
 
+    elseif operation == "bo_customizer_profile"
+        st = _bo_require_session(request)
+        res = st.res
+        ucb_eta = _doe_number(request, "ucb_eta"; default = res.ucb_eta)
+        settings = Dict{String,Any}()
+        raw_s = get(request, "settings", Dict{String,Any}())
+        if raw_s isa AbstractDict
+            for (k, v) in raw_s
+                settings[String(k)] = v
+            end
+        end
+        if _desktop_boolean(request, "restore_best"; default = false)
+            bpos = findfirst(==(res.best_train_row), res.train_rows)
+            bidx = bpos === nothing ? 1 : bpos
+            for (j, f) in enumerate(res.factors)
+                settings[String(f.name)] = QFStats._bo_decode_value(f, res.models[1].X_train[j, bidx])
+            end
+        elseif haskey(request, "maximize_criterion") && request["maximize_criterion"] !== nothing
+            crit = strip(String(request["maximize_criterion"]))
+            if !isempty(crit)
+                cand_only = Int[i for i in st.selected_indices if i > 0]
+                c = QFStats.bo_select_next_candidate(res.candidates, res.models[1].X_train, res.factors, crit, cand_only;
+                                                     include_nonconforming = res.include_nonconforming, ucb_eta = ucb_eta)
+                if c > 0
+                    for (j, f) in enumerate(res.factors)
+                        settings[String(f.name)] = res.candidates.raw_values[j][c]
+                    end
+                end
+            end
+        end
+        X_b = _bo_batch_matrix(st)
+        cprof = QFStats.bo_customizer_profile_evaluate(res, settings, X_b; n_grid = 19, ucb_eta = ucb_eta)
+        return Dict{String,Any}("bo_id" => st.id, "customizer_profiler" => cprof)
+
+    elseif operation == "bo_save_formulas"
+        st = _bo_require_session(request)
+        table = require_table(SESSION[])
+        resp_s = strip(_desktop_string(request, "response"; default = "", empty = true))
+        resp_sym = isempty(resp_s) ? nothing : Symbol(resp_s)
+        inc_var = _desktop_boolean(request, "include_variance"; default = false)
+        saved = QFStats.bo_save_gp_formulas!(table, st.res; response = resp_sym, include_variance = inc_var)
+        _DESKTOP_DATA_VERSION[] += 1
+        return Dict{String,Any}("saved_columns" => saved, "count" => length(saved))
+
+    elseif operation == "bo_export_candidates"
+        st = _bo_require_session(request)
+        cand_dt = QFStats.bo_export_candidates(st.res, st.selected_indices)
+        SESSION[] = Session(cand_dt, cand_dt.name, copy(SESSION[].script))
+        _DESKTOP_OFFSET[] = 0
+        return Dict{String,Any}("created_table" => true, "rows" => n_rows(cand_dt))
+
     elseif operation == "bo_export_batch"
         st = _bo_require_session(request)
         table = require_table(SESSION[])
         loc = lowercase(strip(_desktop_string(request, "location"; default = "append")))
         loc_sym = loc == "new_table" ? :new_table : :append
         randomize = _desktop_boolean(request, "randomize"; default = true)
+        inc_idx = _desktop_boolean(request, "include_candidate_index"; default = false)
         include_reason = _desktop_boolean(request, "include_reason"; default = true)
+        inc_pm = _desktop_boolean(request, "include_pred_responses"; default = false)
+        inc_ps = _desktop_boolean(request, "include_pred_sd"; default = false)
         save_des = _desktop_boolean(request, "save_desirability"; default = true)
         save_sc = _desktop_boolean(request, "save_startup_script"; default = true)
         iter_col = st.iteration_col === nothing ? :Iteration : st.iteration_col
         out_dt = QFStats.bo_export_batch!(table, st.res, st.selected_indices, st.selected_reasons;
-            location = loc_sym, randomize = randomize, include_reason = include_reason,
+            custom_points = st.custom_points,
+            location = loc_sym, randomize = randomize,
+            include_candidate_index = inc_idx, include_reason = include_reason,
+            include_pred_responses = inc_pm, include_pred_sd = inc_ps,
             save_desirability = save_des, save_startup_script = save_sc,
             iteration_col = iter_col, batch_size = st.batch_size,
             candidate_size = st.candidate_size, candidate_path = st.candidate_path,

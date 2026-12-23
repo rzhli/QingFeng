@@ -145,6 +145,48 @@ function _parse_expr(p::_SParser, minbp::Int)
     return lhs
 end
 
+function _parse_matrix_literal(p::_SParser)
+    rows = Any[]
+    row = Any[]
+    while true
+        _skip_seps!(p)
+        t = _peek(p)
+        if t.kind === :rbracket
+            _advance!(p)
+            isempty(row) || push!(rows, row)
+            break
+        end
+        push!(row, _parse_expr(p, 0))
+        t = _peek(p)
+        if t.kind === :comma
+            _advance!(p)
+            push!(rows, row)
+            row = Any[]
+        elseif t.kind === :rbracket
+            _advance!(p)
+            push!(rows, row)
+            break
+        elseif t.kind in _SCRIPT_SEP
+            _skip_seps!(p)
+            if _peek(p).kind === :rbracket
+                _advance!(p)
+                push!(rows, row)
+                break
+            end
+        end
+        # Otherwise, another element follows on the same row (whitespace-separated)
+    end
+    if isempty(rows)
+        return Expr(:matrix)
+    elseif all(r -> length(r) == 1, rows)
+        # Comma-separated 1D or nested literal: `[1, 2, 3]` or `[ [1, 2], [3, 4] ]`
+        return Expr(:matrix, (r[1] for r in rows)...)
+    else
+        # Whitespace-separated rows with comma row separators: `[1 2 3, 4 5 6]` or `[1 2 3]`
+        return Expr(:matrix, (Expr(:matrix, r...) for r in rows)...)
+    end
+end
+
 function _parse_prefix(p::_SParser)
     t = _advance!(p)
     k = t.kind
@@ -175,7 +217,7 @@ function _parse_prefix(p::_SParser)
     elseif k === :lbrace
         return Expr(:list, _parse_args(p, :rbrace, "'}'")...)
     elseif k === :lbracket
-        return Expr(:matrix, _parse_args(p, :rbracket, "']'")...)
+        return _parse_matrix_literal(p)
     elseif k === :op && t.text == "<<"
         return Expr(:message, _parse_prefix(p))    # `<<Fit Lognormal` argument form
     elseif k === :op && t.text == "-"

@@ -1182,6 +1182,23 @@ impl Workbench {
                                     if let Some(win) = &mut self.bayesopt_platform {
                                         win.update_profiler(data["profiler"].clone());
                                     }
+                                } else if event.op == "bo_customizer_profile" && !data["customizer_profiler"].is_null() {
+                                    if let Some(win) = &mut self.bayesopt_platform {
+                                        win.update_customizer_profiler(data["customizer_profiler"].clone());
+                                    }
+                                } else if event.op == "bo_save_formulas" {
+                                    self.dirty = true;
+                                    let n = data["count"].as_u64().unwrap_or(0);
+                                    let msg = format!("Saved {n} Gaussian Process prediction/variance column(s) to data table.");
+                                    if let Some(win) = &mut self.bayesopt_platform {
+                                        win.status = msg.clone();
+                                        win.error.clear();
+                                    }
+                                    self.status = msg;
+                                } else if event.op == "bo_export_candidates" && data["created_table"] == true {
+                                    self.saved_path = None;
+                                    self.dirty = true;
+                                    self.show_view(Tab::Data);
                                 }
                                 if event.op == "bo_export_batch" {
                                     self.dirty = true;

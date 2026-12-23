@@ -184,9 +184,9 @@ impl BayesOptLaunchDialog {
                                     ui.label(t("Continuous Kernel:", "连续核函数:"));
                                     egui::ComboBox::from_id_salt("bo_ck")
                                         .selected_text(&self.cont_kernel)
-                                        .width(140.0)
+                                        .width(155.0)
                                         .show_ui(ui, |ui| {
-                                            for k in ["Matern 5/2", "Gaussian", "Cubic", "Matern 3/2"] {
+                                            for k in ["Matern 5/2", "Matern 3/2", "Gaussian", "Exponential", "Cubic"] {
                                                 ui.selectable_value(&mut self.cont_kernel, k.into(), k);
                                             }
                                         });
@@ -195,18 +195,20 @@ impl BayesOptLaunchDialog {
                                     ui.label(t("Nominal Kernel:", "名义核函数:"));
                                     egui::ComboBox::from_id_salt("bo_nk")
                                         .selected_text(&self.nom_kernel)
-                                        .width(140.0)
+                                        .width(155.0)
                                         .show_ui(ui, |ui| {
-                                            ui.selectable_value(&mut self.nom_kernel, "Equal Correlations".into(), "Equal Correlations");
+                                            for k in ["Equal Correlations", "All Pairwise Correlations"] {
+                                                ui.selectable_value(&mut self.nom_kernel, k.into(), k);
+                                            }
                                         });
                                     ui.end_row();
 
                                     ui.label(t("Ordinal Kernel:", "有序核函数:"));
                                     egui::ComboBox::from_id_salt("bo_ok")
                                         .selected_text(&self.ord_kernel)
-                                        .width(140.0)
+                                        .width(155.0)
                                         .show_ui(ui, |ui| {
-                                            for k in ["Equal Correlations", "Gaussian"] {
+                                            for k in ["Equal Correlations", "Gaussian", "All Pairwise Correlations"] {
                                                 ui.selectable_value(&mut self.ord_kernel, k.into(), k);
                                             }
                                         });
@@ -672,12 +674,14 @@ pub struct BayesOptPlatformWindow {
     // Batch controls
     batch_size: i32,
     min_r2_text: String,
+    augmentation_method: String,
     include_nonconforming: bool,
     // Customizer controls
     custom_criterion: String,
     ucb_eta_text: String,
     scatter_x: String,
     scatter_y: String,
+    show_aug_profilers: bool,
     // Candidate controls
     cand_path_input: String,
     cand_size_input: i32,
@@ -685,15 +689,19 @@ pub struct BayesOptPlatformWindow {
     // Export / Make Table options
     export_location: String, // "append" or "new_table"
     export_randomize: bool,
+    export_include_cand_idx: bool,
     export_include_reason: bool,
+    export_include_pred_y: bool,
+    export_include_pred_sd: bool,
     export_save_desirability: bool,
     export_save_script: bool,
     // Collapsible states
     open_current_batch: bool,
     open_customizer: bool,
     open_candidates: bool,
-    // Profiler editable state
+    // Profiler editable states
     profiler_settings: BTreeMap<String, Value>,
+    customizer_settings: BTreeMap<String, Value>,
     // Sub-dialogs & cross-window signals
     constrained_dialog: Option<ConstrainedCandDialog>,
     pub browse_candidate_requested: bool,
@@ -717,23 +725,29 @@ impl BayesOptPlatformWindow {
             tab: BoTab::BatchSelection,
             batch_size,
             min_r2_text: format!("{min_r2:.2}"),
+            augmentation_method: "Automatic".into(),
             include_nonconforming,
             custom_criterion: "Expected Improvement".into(),
             ucb_eta_text: format!("{ucb_eta:.2}"),
             scatter_x: "des".into(),
             scatter_y: "sd".into(),
+            show_aug_profilers: true,
             cand_path_input,
             cand_size_input,
             sort_by,
             export_location: "append".into(),
             export_randomize: true,
+            export_include_cand_idx: false,
             export_include_reason: true,
+            export_include_pred_y: false,
+            export_include_pred_sd: false,
             export_save_desirability: true,
             export_save_script: true,
             open_current_batch: true,
             open_customizer: true,
             open_candidates: true,
             profiler_settings: BTreeMap::new(),
+            customizer_settings: BTreeMap::new(),
             constrained_dialog: None,
             browse_candidate_requested: false,
             open_launch_requested: false,
@@ -748,12 +762,16 @@ impl BayesOptPlatformWindow {
     pub fn update_bo(&mut self, bo: Value) {
         let keep_profiler = bo["profiler"].is_null() && !self.bo["profiler"].is_null();
         let old_prof = if keep_profiler { self.bo["profiler"].clone() } else { Value::Null };
+        let keep_cprof = bo["customizer_profiler"].is_null() && !self.bo["customizer_profiler"].is_null();
+        let old_cprof = if keep_cprof { self.bo["customizer_profiler"].clone() } else { Value::Null };
         self.bo = bo;
         if keep_profiler {
             self.bo["profiler"] = old_prof;
-        } else {
-            self.sync_profiler_settings();
         }
+        if keep_cprof {
+            self.bo["customizer_profiler"] = old_cprof;
+        }
+        self.sync_profiler_settings();
         self.batch_size = self.bo["batch_size"].as_i64().unwrap_or(self.batch_size as i64).clamp(1, 50) as i32;
         if let Some(p) = self.bo["candidate_path"].as_str() {
             if !p.is_empty() {
@@ -769,6 +787,12 @@ impl BayesOptPlatformWindow {
         self.error.clear();
     }
 
+    pub fn update_customizer_profiler(&mut self, cprof: Value) {
+        self.bo["customizer_profiler"] = cprof;
+        self.sync_profiler_settings();
+        self.error.clear();
+    }
+
     pub fn set_candidate_path(&mut self, path: String) -> Value {
         self.cand_path_input = path.clone();
         native!({
@@ -780,10 +804,16 @@ impl BayesOptPlatformWindow {
     }
 
     fn sync_profiler_settings(&mut self) {
-        self.profiler_settings.clear();
         if let Value::Object(map) = &self.bo["profiler"]["current_factors"] {
+            self.profiler_settings.clear();
             for (k, v) in map {
                 self.profiler_settings.insert(k.clone(), v.clone());
+            }
+        }
+        if let Value::Object(map) = &self.bo["customizer_profiler"]["current_factors"] {
+            self.customizer_settings.clear();
+            for (k, v) in map {
+                self.customizer_settings.insert(k.clone(), v.clone());
             }
         }
     }
@@ -827,7 +857,7 @@ impl BayesOptPlatformWindow {
                         .show(ui, |ui| match self.tab.clone() {
                             BoTab::BatchSelection => self.show_batch_selection_tab(ui, &mut request),
                             BoTab::CurrentModel => self.show_current_model_tab(ui, &mut request),
-                            BoTab::Response(idx) => self.show_response_tab(ui, idx),
+                            BoTab::Response(idx) => self.show_response_tab(ui, idx, &mut request),
                         });
                 });
             });
@@ -868,6 +898,19 @@ impl BayesOptPlatformWindow {
                             "candidate_size": self.cand_size_input,
                             "auto_batch": true,
                         }));
+                        ui.close();
+                    }
+                    if ui.button(t("Export Candidate Set to Data Table", "导出候选集到数据表")).clicked() {
+                        *request = Some(native!({"op": "bo_export_candidates", "bo_id": bo_id.clone()}));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(t("Save Prediction Formulas (All Responses)", "保存全部响应预测公式")).clicked() {
+                        *request = Some(native!({"op": "bo_save_formulas", "bo_id": bo_id.clone(), "include_variance": false}));
+                        ui.close();
+                    }
+                    if ui.button(t("Save Prediction & Variance Formulas", "保存预测与方差公式")).clicked() {
+                        *request = Some(native!({"op": "bo_save_formulas", "bo_id": bo_id.clone(), "include_variance": true}));
                         ui.close();
                     }
                     ui.separator();
@@ -967,7 +1010,16 @@ impl BayesOptPlatformWindow {
                     ui.label(t("Batch Size:", "批量大小:"));
                     ui.add(egui::DragValue::new(&mut self.batch_size).range(1..=50));
                     ui.label(t("Min RSquare:", "最小 R²:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.min_r2_text).desired_width(54.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.min_r2_text).desired_width(50.0));
+                    ui.label(t("Method:", "策略:"));
+                    egui::ComboBox::from_id_salt("bo_aug_method")
+                        .selected_text(&self.augmentation_method)
+                        .width(155.0)
+                        .show_ui(ui, |ui| {
+                            for m in ["Automatic", "Space Filling Exploration", "Refine Model", "Confirm & Challenge"] {
+                                ui.selectable_value(&mut self.augmentation_method, m.into(), m);
+                            }
+                        });
                     ui.checkbox(&mut self.include_nonconforming, t("Include Non-Conforming", "含超约束点"));
                     if ui.button(t("Autoselect Batch", "自动选择批次")).clicked() {
                         let mr2: f64 = self.min_r2_text.trim().parse().unwrap_or(0.25);
@@ -977,6 +1029,7 @@ impl BayesOptPlatformWindow {
                             "bo_id": bo_id.clone(),
                             "batch_size": self.batch_size,
                             "min_r2": mr2,
+                            "augmentation_method": self.augmentation_method.clone(),
                             "include_nonconforming": self.include_nonconforming,
                             "ucb_eta": eta,
                         }));
@@ -1056,7 +1109,10 @@ impl BayesOptPlatformWindow {
                                     ui.selectable_value(&mut self.export_location, "new_table".into(), t("Create New Data Table", "生成新数据表"));
                                 });
                             ui.checkbox(&mut self.export_randomize, t("Randomize Runs", "随机化顺序"));
-                            ui.checkbox(&mut self.export_include_reason, t("Reason Added", "含加入原因"));
+                            ui.checkbox(&mut self.export_include_cand_idx, t("Candidate Row Index", "候选集行号"));
+                            ui.checkbox(&mut self.export_include_reason, t("Reason Added", "加入原因"));
+                            ui.checkbox(&mut self.export_include_pred_y, t("Predicted Y", "预测响应"));
+                            ui.checkbox(&mut self.export_include_pred_sd, t("Pred Std Dev", "预测标准差"));
                             ui.checkbox(&mut self.export_save_desirability, t("Save Desirability", "保存期望度"));
                             ui.checkbox(&mut self.export_save_script, t("Save Startup Script", "保存续跑脚本"));
                             let can_export = !batch_rows.is_empty();
@@ -1079,7 +1135,10 @@ impl BayesOptPlatformWindow {
                                     "bo_id": bo_id.clone(),
                                     "location": self.export_location.clone(),
                                     "randomize": self.export_randomize,
+                                    "include_candidate_index": self.export_include_cand_idx,
                                     "include_reason": self.export_include_reason,
+                                    "include_pred_responses": self.export_include_pred_y,
+                                    "include_pred_sd": self.export_include_pred_sd,
                                     "save_desirability": self.export_save_desirability,
                                     "save_startup_script": self.export_save_script,
                                 }));
@@ -1124,11 +1183,16 @@ impl BayesOptPlatformWindow {
                         }));
                     }
                     ui.separator();
+                    ui.checkbox(&mut self.show_aug_profilers, t("Augmented Profilers", "增广刻画器"));
                     ui.label("Plot X:");
                     axis_combo(ui, "bo_sc_x", &mut self.scatter_x);
                     ui.label("Y:");
                     axis_combo(ui, "bo_sc_y", &mut self.scatter_y);
                 });
+                if self.show_aug_profilers {
+                    ui.add_space(4.0);
+                    self.show_customizer_profilers(ui, request);
+                }
                 ui.add_space(4.0);
                 if let Some(clicked_idx) = self.draw_acquisition_scatter(ui) {
                     *request = Some(native!({
@@ -1154,6 +1218,9 @@ impl BayesOptPlatformWindow {
                     }
                     if ui.button(t("Generate Constrained (Hit-and-Run)...", "生成复杂约束候选集...")).clicked() {
                         self.constrained_dialog = Some(ConstrainedCandDialog::from_bo(&self.bo));
+                    }
+                    if ui.button(t("Export Candidate Set", "导出候选集表")).clicked() {
+                        *request = Some(native!({"op": "bo_export_candidates", "bo_id": bo_id.clone()}));
                     }
                     ui.separator();
                     ui.label(t("Sort By:", "排序依据:"));
@@ -1288,6 +1355,135 @@ impl BayesOptPlatformWindow {
                     });
             });
         }
+    }
+
+    fn show_customizer_profilers(&mut self, ui: &mut egui::Ui, request: &mut Option<Value>) {
+        let bo_id = self.bo_id();
+        let cprof = self.bo["customizer_profiler"].clone();
+        if cprof.is_null() {
+            return;
+        }
+        let slices = cprof["slices"].as_array().cloned().unwrap_or_default();
+        let cur_acqs = &cprof["current_acquisitions"];
+        if slices.is_empty() {
+            return;
+        }
+        let eta: f64 = self.ucb_eta_text.trim().parse().unwrap_or(1.96);
+
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(250, 251, 253))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(t("Augmented Acquisition Profiler:", "增广采集函数刻画器:"));
+                    for (lbl, crit) in [
+                        ("Max EI", "Expected Improvement"),
+                        ("Max Des", "Bayesian Desirability"),
+                        ("Max Des SD", "Bayesian Desirability Std Dev"),
+                        ("Max UCB", "Upper Confidence Bound"),
+                        ("Max MM SD", "Multimodel Prediction Variance"),
+                        ("Max MaxPro", "MaxPro Space Filling"),
+                    ] {
+                        if ui.small_button(lbl).clicked() {
+                            *request = Some(native!({
+                                "op": "bo_customizer_profile",
+                                "bo_id": bo_id.clone(),
+                                "maximize_criterion": crit,
+                                "ucb_eta": eta,
+                            }));
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .button(egui::RichText::new(t("Add Current Profiler Settings to Batch", "将当前刻画器设置加入批次")).strong())
+                        .clicked()
+                    {
+                        *request = Some(native!({
+                            "op": "bo_add_profiler_point",
+                            "bo_id": bo_id.clone(),
+                            "settings": Value::Object(self.customizer_settings.clone()),
+                            "reason": "Profiler Custom Point",
+                        }));
+                    }
+                    if ui.small_button(t("Restore Best Training Point", "恢复最优训练点")).clicked() {
+                        *request = Some(native!({
+                            "op": "bo_customizer_profile",
+                            "bo_id": bo_id.clone(),
+                            "restore_best": true,
+                            "ucb_eta": eta,
+                        }));
+                    }
+                });
+                ui.add_space(4.0);
+
+                let acq_rows: [(&str, &str, &str, egui::Color32); 6] = [
+                    ("Bayes Des", "desirability", "bayes_desirability", egui::Color32::from_rgb(38, 102, 168)),
+                    ("Des SD", "desirability_sd", "bayes_desirability_sd", egui::Color32::from_rgb(168, 92, 24)),
+                    ("EI", "ei", "expected_improvement", egui::Color32::from_rgb(28, 134, 72)),
+                    ("UCB", "ucb", "ucb", egui::Color32::from_rgb(126, 62, 162)),
+                    ("MM SD", "multimodel_sd", "multimodel_sd", egui::Color32::from_rgb(186, 56, 68)),
+                    ("MaxPro", "maxpro", "maxpro", egui::Color32::from_rgb(46, 128, 132)),
+                ];
+                let mut changed = false;
+                let cell_w = 112.0_f32;
+                let cell_h = 46.0_f32;
+                egui::ScrollArea::horizontal().id_salt("bo_cprof_scroll").show(ui, |ui| {
+                    for (lbl, slice_key, cur_key, color) in acq_rows {
+                        let cur_val = cur_acqs[cur_key].as_f64().unwrap_or(0.0);
+                        let (mut ylo, mut yhi) = (f64::INFINITY, f64::NEG_INFINITY);
+                        for sl in &slices {
+                            if let Some(arr) = sl[slice_key].as_array() {
+                                for v in arr {
+                                    if let Some(f) = v.as_f64() {
+                                        if f.is_finite() {
+                                            ylo = ylo.min(f);
+                                            yhi = yhi.max(f);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !ylo.is_finite() || (yhi - ylo).abs() < 1e-12 {
+                            ylo = (cur_val - 0.1).max(0.0);
+                            yhi = cur_val + 0.1;
+                        }
+                        let pad = (yhi - ylo) * 0.08;
+                        ylo = (ylo - pad).max(0.0);
+                        yhi += pad;
+
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(egui::vec2(96.0, cell_h), egui::Layout::top_down(egui::Align::RIGHT), |ui| {
+                                ui.label(egui::RichText::new(lbl).strong().size(10.5));
+                                ui.label(egui::RichText::new(format!("{cur_val:.4}")).color(color).size(10.0));
+                            });
+                            for sl in &slices {
+                                if let Some((fnm, nv)) = draw_acq_cell(ui, sl, slice_key, ylo, yhi, color, cell_w, cell_h) {
+                                    self.customizer_settings.insert(fnm, nv);
+                                    changed = true;
+                                }
+                            }
+                        });
+                    }
+                    // Factor names footer
+                    ui.horizontal(|ui| {
+                        ui.add_space(104.0);
+                        for sl in &slices {
+                            let fnm = sl["factor"].as_str().unwrap_or("");
+                            ui.allocate_ui_with_layout(egui::vec2(cell_w, 18.0), egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                                ui.label(egui::RichText::new(fnm).strong().size(10.0));
+                            });
+                        }
+                    });
+                });
+
+                if changed {
+                    *request = Some(native!({
+                        "op": "bo_customizer_profile",
+                        "bo_id": bo_id,
+                        "settings": Value::Object(self.customizer_settings.clone()),
+                        "ucb_eta": eta,
+                    }));
+                }
+            });
     }
 
     fn draw_acquisition_scatter(&self, ui: &mut egui::Ui) -> Option<i64> {
@@ -1723,14 +1919,34 @@ impl BayesOptPlatformWindow {
     // Tab 3+: Per-Response Model Tab
     // -----------------------------------------------------------------------
 
-    fn show_response_tab(&self, ui: &mut egui::Ui, idx: usize) {
+    fn show_response_tab(&self, ui: &mut egui::Ui, idx: usize, request: &mut Option<Value>) {
         let Some(models) = self.bo["models"].as_array() else { return; };
         let Some(m) = models.get(idx) else { return; };
         let rname = m["response"].as_str().unwrap_or("Response");
         let r2 = m["loo_r2"].as_f64().unwrap_or(0.0);
         let rmse = m["loo_rmse"].as_f64().unwrap_or(0.0);
+        let bo_id = self.bo_id();
 
-        ui.label(egui::RichText::new(format!("Response Gaussian Process Model: {rname}")).strong().size(14.0));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(format!("Response Gaussian Process Model: {rname}")).strong().size(14.0));
+            ui.separator();
+            if ui.button(t("Save Prediction Formula", "保存预测公式")).clicked() {
+                *request = Some(native!({
+                    "op": "bo_save_formulas",
+                    "bo_id": bo_id.clone(),
+                    "response": rname.to_owned(),
+                    "include_variance": false,
+                }));
+            }
+            if ui.button(t("Save Prediction & Variance Formulas", "保存预测与方差公式")).clicked() {
+                *request = Some(native!({
+                    "op": "bo_save_formulas",
+                    "bo_id": bo_id.clone(),
+                    "response": rname.to_owned(),
+                    "include_variance": true,
+                }));
+            }
+        });
         ui.add_space(4.0);
 
         ui.horizontal_top(|ui| {
@@ -1880,6 +2096,85 @@ fn axis_combo(ui: &mut egui::Ui, id: &str, val: &mut String) {
                 ui.selectable_value(val, k.into(), scatter_axis_label(k));
             }
         });
+}
+
+fn draw_acq_cell(
+    ui: &mut egui::Ui,
+    sl: &Value,
+    key: &str,
+    ylo: f64,
+    yhi: f64,
+    color: egui::Color32,
+    w: f32,
+    h: f32,
+) -> Option<(String, Value)> {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click_and_drag());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 0.0, egui::Color32::WHITE);
+    p.rect_stroke(rect, 0.0, egui::Stroke::new(0.7_f32, egui::Color32::from_gray(190)), egui::StrokeKind::Inside);
+    let plot = rect.shrink2(egui::vec2(4.0, 4.0));
+    let fname = sl["factor"].as_str().unwrap_or("").to_owned();
+    let kind = sl["kind"].as_str().unwrap_or("continuous");
+    let vals = sl[key].as_array()?;
+    let map_y = |v: f64| -> f32 {
+        let f = ((v - ylo) / (yhi - ylo).max(1e-12)).clamp(0.0, 1.0) as f32;
+        plot.bottom() - f * plot.height()
+    };
+    if kind == "continuous" || kind == "mixture" {
+        let lo = sl["low"].as_f64().unwrap_or(0.0);
+        let hi = sl["high"].as_f64().unwrap_or(1.0);
+        let cur = sl["current"].as_f64().unwrap_or(lo);
+        let xs = sl["x"].as_array()?;
+        let n = xs.len().min(vals.len());
+        if n < 2 {
+            return None;
+        }
+        let map_x = |v: f64| -> f32 {
+            let f = ((v - lo) / (hi - lo).max(1e-12)).clamp(0.0, 1.0) as f32;
+            plot.left() + f * plot.width()
+        };
+        let pts: Vec<egui::Pos2> = (0..n)
+            .map(|i| egui::pos2(map_x(xs[i].as_f64().unwrap_or(lo)), map_y(vals[i].as_f64().unwrap_or(0.0))))
+            .collect();
+        p.add(egui::Shape::line(pts, egui::Stroke::new(1.4_f32, color)));
+        let cx = map_x(cur);
+        p.line_segment(
+            [egui::pos2(cx, plot.top()), egui::pos2(cx, plot.bottom())],
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(205, 36, 48)),
+        );
+        if resp.clicked() || resp.drag_stopped() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let frac = ((pos.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0) as f64;
+                return Some((fname, native!(lo + frac * (hi - lo))));
+            }
+        }
+    } else {
+        let levels = sl["levels"].as_array()?;
+        let cur = sl["current"].as_str().unwrap_or("");
+        let nl = levels.len().min(vals.len());
+        if nl == 0 {
+            return None;
+        }
+        let step = plot.width() / nl as f32;
+        for li in 0..nl {
+            let cx = plot.left() + (li as f32 + 0.5) * step;
+            let is_cur = levels[li].as_str() == Some(cur);
+            p.circle_filled(
+                egui::pos2(cx, map_y(vals[li].as_f64().unwrap_or(0.0))),
+                if is_cur { 3.5 } else { 2.5 },
+                if is_cur { egui::Color32::from_rgb(205, 36, 48) } else { color },
+            );
+        }
+        if resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let li = (((pos.x - plot.left()) / step).floor() as isize).clamp(0, (nl - 1) as isize) as usize;
+                if let Some(s) = levels[li].as_str() {
+                    return Some((fname, native!(s.to_owned())));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn draw_profiler_cell(

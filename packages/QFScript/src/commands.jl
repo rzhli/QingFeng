@@ -1745,11 +1745,23 @@ function _cmd_bayesian_optimization(env::ScriptEnv, raw)
                 sh = _chead(s)
                 sh === :batchsize && (opts[:batch_size] = _int(_cargs(s)[1]))
                 sh === :minimumrsquare && (opts[:min_r2] = _number(_cargs(s)[1]))
+                if sh === :augmentationmethod && !isempty(_cargs(s))
+                    am = lowercase(replace(string(_cargs(s)[1]), r"[^a-z]" => ""))
+                    opts[:augmentation_method] = occursin("space", am) ? :space_filling :
+                                                 occursin("refine", am) ? :refine_model :
+                                                 occursin("confirm", am) ? :confirm_challenge : :auto
+                end
             end
-        elseif h === :batchselection
+        elseif h === :batchselection || h === :loadcandidatesetfromdatatable
             p = extract_cand_path(c)
             p !== nothing && (opts[:candidate_path] = p)
-        elseif h in (:settab, :responsemodeltab, :ucbeta)
+        elseif h === :runorder
+            # Optional Run Order column
+            ro = _role_cols(c)
+            isempty(ro) || (opts[:run_order_col] = ro[1])
+        elseif h in (:settab, :responsemodeltab, :ucbeta, :allresponsesprofiler,
+                     :augmentedpredictionprofiler, :augmentedacquisitionfunctionsprofiler,
+                     :maketableoptions, :showtablecolumns, :selectruns)
             h === :ucbeta && (opts[:ucb_eta] = _number(_cargs(c)[1]))
         else
             throw(_unsupported("Bayesian Optimization", c))

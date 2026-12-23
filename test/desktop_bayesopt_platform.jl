@@ -123,4 +123,103 @@ using QingFeng
         @test r_gen["data"]["created_table"] === true
         @test r_gen["data"]["generated_rows"] == 120
     end
+
+    @testset "General platform features: Exponential/Anisotropic kernels, Augmented Profiler, Formulas, Candidate Export, QFScript" begin
+        # 1. QFScript Random Linearly Constrained Uniform + As Table
+        script = """
+        A = [1 1 1 0 0, 0 0 0 1 1];
+        b = [100, 100];
+        L = [0, 0, 0, 0, 0];
+        U = [100, 100, 100, 100, 100];
+        G = [1, 1, 1, 2, 2];
+        LC = [1, 1];
+        UC = [2, 2];
+        pts = Random Linearly Constrained Uniform( 40, A, b, L, U, 2, 0, 0, 15, 5, 1e-8, G, LC, UC );
+        dt = As Table( pts );
+        """
+        out_dt = QFScript.run_script(script)[end]
+        @test out_dt isa DataTable
+        @test n_rows(out_dt) == 40 && n_cols(out_dt) == 5
+        for i in 1:40
+            @test isapprox(out_dt["Col1"][i] + out_dt["Col2"][i] + out_dt["Col3"][i], 100.0; atol = 1e-4)
+            @test isapprox(out_dt["Col4"][i] + out_dt["Col5"][i], 100.0; atol = 1e-4)
+        end
+
+        # 2. General launch with Exponential + All Pairwise Correlations (anisotropic categorical)
+        path = joinpath(@__DIR__, "..", "examples", "lnp-formulation-bo.qf")
+        @test QingFeng.desktop_dispatch(Dict("op" => "open", "path" => path))["ok"]
+        r_l = QingFeng.desktop_dispatch(Dict(
+            "op" => "bo_launch",
+            "y" => ["Potency", "Particle Size"],
+            "x" => ["PE Glylated Lipid", "Helper Lipid", "Ionizable Lipid", "Structural Lipid",
+                    "Ionizable Lipid Type", "Lipid Nitrogen / Nucleic Phosphate Ratio", "Total Flow Rate"],
+            "cont_kernel" => "Exponential",
+            "nom_kernel" => "All Pairwise Correlations",
+            "batch_size" => 2,
+            "candidate_size" => 400,
+        ))
+        @test r_l["ok"]
+        bo = r_l["data"]["bo"]
+        bo_id = bo["bo_id"]
+        @test bo["cont_kernel"] == "Exponential"
+        @test bo["nom_kernel"] == "All Pairwise Correlations"
+        @test !isnothing(bo["customizer_profiler"])
+
+        # 3. Augmentation method override in Autoselect Batch
+        r_sf = QingFeng.desktop_dispatch(Dict(
+            "op" => "bo_autoselect", "bo_id" => bo_id, "batch_size" => 3,
+            "augmentation_method" => "Refine Model",
+        ))
+        @test r_sf["ok"]
+        @test r_sf["data"]["bo"]["phase"] == "Refine Model"
+        @test length(r_sf["data"]["bo"]["batch"]) == 3
+
+        # 4. Batch Customizer Augmented Profiler: Maximize UCB -> Add Current Profiler Settings -> Restore Best
+        r_cp = QingFeng.desktop_dispatch(Dict(
+            "op" => "bo_customizer_profile", "bo_id" => bo_id,
+            "maximize_criterion" => "Upper Confidence Bound", "ucb_eta" => 2.0,
+        ))
+        @test r_cp["ok"]
+        cur_f = r_cp["data"]["customizer_profiler"]["current_factors"]
+        @test length(cur_f) == 7
+
+        r_ap = QingFeng.desktop_dispatch(Dict(
+            "op" => "bo_add_profiler_point", "bo_id" => bo_id,
+            "settings" => Dict(k => v for (k, v) in cur_f),
+            "reason" => "Custom Profiler Point",
+        ))
+        @test r_ap["ok"]
+        @test length(r_ap["data"]["bo"]["batch"]) == 4
+
+        r_rb = QingFeng.desktop_dispatch(Dict(
+            "op" => "bo_customizer_profile", "bo_id" => bo_id, "restore_best" => true,
+        ))
+        @test r_rb["ok"]
+
+        # 5. Save Prediction & Variance Formulas directly to Data Table
+        r_fm = QingFeng.desktop_dispatch(Dict(
+            "op" => "bo_save_formulas", "bo_id" => bo_id, "include_variance" => true,
+        ))
+        @test r_fm["ok"]
+        @test r_fm["data"]["count"] == 4
+        @test has_column(QingFeng.SESSION[].table, "Pred Formula Potency")
+        @test has_column(QingFeng.SESSION[].table, "Pred Variance Potency")
+
+        # 6. Export Batch with full Make Table options (including custom off-grid point!)
+        r_eb = QingFeng.desktop_dispatch(Dict(
+            "op" => "bo_export_batch", "bo_id" => bo_id, "location" => "append",
+            "include_candidate_index" => true, "include_pred_responses" => true, "include_pred_sd" => true,
+        ))
+        @test r_eb["ok"]
+        @test r_eb["data"]["added_rows"] == 4
+        @test has_column(QingFeng.SESSION[].table, "Candidate Set Row")
+        @test has_column(QingFeng.SESSION[].table, "Pred Potency")
+        @test has_column(QingFeng.SESSION[].table, "Pred Std Dev Potency")
+
+        # 7. Export Candidate Set to Data Table
+        r_ec = QingFeng.desktop_dispatch(Dict("op" => "bo_export_candidates", "bo_id" => bo_id))
+        @test r_ec["ok"]
+        @test r_ec["data"]["created_table"] === true
+        @test r_ec["data"]["rows"] == 400
+    end
 end

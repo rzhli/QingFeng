@@ -26,9 +26,10 @@ const _DESKTOP_OPERATIONS = Set((
     "table_op_inspect", "table_op_run",
     "classical_doe_choices", "classical_doe_preview", "classical_doe_table",
     "bayesopt_sim_example", "bayesopt_sim_run", "bayesopt_sim_reset", "bayesopt_sim_multirun", "bayesopt_sim_compare",
-    "bo_launch", "bo_autoselect", "bo_custom_add", "bo_batch_remove", "bo_batch_clear",
+    "bo_launch", "bo_autoselect", "bo_custom_add", "bo_add_profiler_point", "bo_batch_remove", "bo_batch_clear",
     "bo_sort_candidates", "bo_load_candidates", "bo_generate_constrained",
-    "bo_profile_update", "bo_export_batch", "bo_save_script",
+    "bo_profile_update", "bo_customizer_profile", "bo_save_formulas",
+    "bo_export_candidates", "bo_export_batch", "bo_save_script",
     "doc_journal", "doc_notebook", "doc_workflow", "doc_project", "doc_app", "doc_addin",
     "db_conn_tables", "db_conn_open", "db_conn_save",
     "delete_columns", "cycle_modeling_type", "run_table_script", "run_script",
@@ -1005,7 +1006,7 @@ function desktop_dispatch(request)
                 "message" => message)
             # Width scans do not change the page, row states or report. Avoid
             # retransmitting the whole visible table for each column batch.
-            operation in ("column_width_values", "table_filter", "table_summary", "row_statistics_preview", "formula_source", "formula_preview", "fit_model_profile", "fit_model_optimize", "fit_model_compare_opt", "fit_model_validation", "render_report_plots", "bo_autoselect", "bo_custom_add", "bo_batch_remove", "bo_batch_clear", "bo_sort_candidates", "bo_profile_update") ||
+            operation in ("column_width_values", "table_filter", "table_summary", "row_statistics_preview", "formula_source", "formula_preview", "fit_model_profile", "fit_model_optimize", "fit_model_compare_opt", "fit_model_validation", "render_report_plots", "bo_autoselect", "bo_custom_add", "bo_add_profiler_point", "bo_batch_remove", "bo_batch_clear", "bo_sort_candidates", "bo_profile_update", "bo_customizer_profile") ||
                 (operation == "data_filter" && get(parsed, "action", "read") == "read") ||
                 (operation == "row_editor" && !value["changed"]) || (response["snapshot"] = _desktop_snapshot())
             value isa AbstractDict && (response["data"] = value)
