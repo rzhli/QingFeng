@@ -94,10 +94,8 @@ impl BayesOptLaunchDialog {
         busy: bool,
     ) -> (Option<Value>, bool) {
         let mut open = true;
-        let mut close = false;
+        let mut keep = true;
         let mut request = None;
-        self.open_simulator_requested = false;
-        self.browse_candidate_requested = false;
 
         egui::Window::new(t("Bayesian Optimization", "贝叶斯优化"))
             .id(egui::Id::new("bayesopt_launch_window"))
@@ -105,7 +103,26 @@ impl BayesOptLaunchDialog {
             .default_size([760.0, 520.0])
             .resizable(true)
             .show(ctx, |ui| {
-                ui.add_enabled_ui(!busy, |ui| {
+                let (r, k) = self.show_ui(ui, snapshot, busy);
+                request = r;
+                keep = k;
+            });
+
+        (request, open && keep)
+    }
+
+    pub fn show_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        busy: bool,
+    ) -> (Option<Value>, bool) {
+        let mut close = false;
+        let mut request = None;
+        self.open_simulator_requested = false;
+        self.browse_candidate_requested = false;
+
+        ui.add_enabled_ui(!busy, |ui| {
                     ui.horizontal_top(|ui| {
                         // Left: Column picker
                         ui.vertical(|ui| {
@@ -296,9 +313,8 @@ impl BayesOptLaunchDialog {
                         });
                     });
                 });
-            });
 
-        (request, open && !close)
+        (request, !close)
     }
 }
 
@@ -825,9 +841,6 @@ impl BayesOptPlatformWindow {
     pub fn show(&mut self, ctx: &egui::Context, busy: bool) -> (Option<Value>, bool) {
         let mut open = true;
         let mut request: Option<Value> = None;
-        self.browse_candidate_requested = false;
-        self.open_launch_requested = false;
-        self.open_simulator_requested = false;
 
         let title = format!(
             "{} — {}",
@@ -842,25 +855,36 @@ impl BayesOptPlatformWindow {
             .min_size([760.0, 520.0])
             .resizable(true)
             .show(ctx, |ui| {
-                ui.add_enabled_ui(!busy, |ui| {
-                    // Header bar with Red Triangle menu & live badges
-                    self.show_header(ui, &mut request);
-                    ui.separator();
-
-                    // Tab bar: Batch Selection | Current Model | Response tabs...
-                    self.show_tab_bar(ui);
-                    ui.separator();
-
-                    egui::ScrollArea::vertical()
-                        .id_salt("bo_main_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| match self.tab.clone() {
-                            BoTab::BatchSelection => self.show_batch_selection_tab(ui, &mut request),
-                            BoTab::CurrentModel => self.show_current_model_tab(ui, &mut request),
-                            BoTab::Response(idx) => self.show_response_tab(ui, idx, &mut request),
-                        });
-                });
+                request = self.show_ui(ctx, ui, busy);
             });
+
+        (request, open)
+    }
+
+    pub fn show_ui(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, busy: bool) -> Option<Value> {
+        let mut request: Option<Value> = None;
+        self.browse_candidate_requested = false;
+        self.open_launch_requested = false;
+        self.open_simulator_requested = false;
+
+        ui.add_enabled_ui(!busy, |ui| {
+            // Header bar with Red Triangle menu & live badges
+            self.show_header(ui, &mut request);
+            ui.separator();
+
+            // Tab bar: Batch Selection | Current Model | Response tabs...
+            self.show_tab_bar(ui);
+            ui.separator();
+
+            egui::ScrollArea::vertical()
+                .id_salt("bo_main_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| match self.tab.clone() {
+                    BoTab::BatchSelection => self.show_batch_selection_tab(ui, &mut request),
+                    BoTab::CurrentModel => self.show_current_model_tab(ui, &mut request),
+                    BoTab::Response(idx) => self.show_response_tab(ui, idx, &mut request),
+                });
+        });
 
         // Optional Hit-and-Run Constrained Candidate Generator popup
         if let Some(mut dlg) = self.constrained_dialog.take() {
@@ -872,7 +896,7 @@ impl BayesOptPlatformWindow {
             }
         }
 
-        (request, open)
+        request
     }
 
     fn show_header(&mut self, ui: &mut egui::Ui, request: &mut Option<Value>) {

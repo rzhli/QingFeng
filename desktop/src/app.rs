@@ -745,7 +745,10 @@ impl Workbench {
             let restores_classical_dialog = event.op == "run_table_script"
                 && event.result.as_ref().ok().and_then(|reply| reply.data.as_ref())
                     .is_some_and(|data| data["dialog"] == "classical_doe");
-            let restores_dialog = restores_custom_dialog || restores_classical_dialog;
+            let restores_bo_dialog = matches!(event.op.as_str(), "run_table_script" | "run_script")
+                && event.result.as_ref().ok().and_then(|reply| reply.data.as_ref())
+                    .is_some_and(|data| data["dialog"] == "bayesopt_platform");
+            let restores_dialog = restores_custom_dialog || restores_classical_dialog || restores_bo_dialog;
             // Scripts may mutate the table before a later statement raises an error.
             if matches!(
                 event.op.as_str(),
@@ -4793,21 +4796,21 @@ impl Workbench {
                 if open { self.bayesopt_platform = Some(win); }
                 if let Some(request) = request { self.submit(request); }
             }
-            if let Some((mut picker, for_platform)) = self.bo_cand_picker.take() {
-                let mut open = true;
-                let chosen = picker.show(ctx, &mut open);
-                if let Some(path) = chosen {
-                    if for_platform {
-                        if let Some(win) = &mut self.bayesopt_platform {
-                            let req = win.set_candidate_path(path);
-                            self.submit(req);
-                        }
-                    } else if let Some(dlg) = &mut self.bayesopt_launch {
-                        dlg.candidate_path = path;
+        }
+        if let Some((mut picker, for_platform)) = self.bo_cand_picker.take() {
+            let mut open = true;
+            let chosen = picker.show(ctx, &mut open);
+            if let Some(path) = chosen {
+                if for_platform {
+                    if let Some(win) = &mut self.bayesopt_platform {
+                        let req = win.set_candidate_path(path);
+                        self.submit(req);
                     }
-                } else if open {
-                    self.bo_cand_picker = Some((picker, for_platform));
+                } else if let Some(dlg) = &mut self.bayesopt_launch {
+                    dlg.candidate_path = path;
                 }
+            } else if open {
+                self.bo_cand_picker = Some((picker, for_platform));
             }
         }
         if let Some(mut dialog) = self.oc_curve.take() {
@@ -6564,6 +6567,118 @@ impl Workbench {
                 },
             );
             if keep { self.bayesopt_sim = Some(dialog); }
+            if let Some(r) = req { self.submit(r); }
+        }
+
+        // 4b. Bayesian Optimization Launch Dialog
+        if let Some(mut dialog) = self.bayesopt_launch.take() {
+            let mut keep = true;
+            let mut req = None;
+            let id = egui::ViewportId::from_hash_of("bayesopt_launch_os_win");
+            ctx.show_viewport_immediate(
+                id,
+                egui::ViewportBuilder::default()
+                    .with_icon(crate::icons::application_icon())
+                    .with_app_id("org.qingfeng.QingFeng")
+                    .with_title(format!("{} - QingFeng", t("Bayesian Optimization", "贝叶斯优化")))
+                    .with_inner_size([800.0, 560.0])
+                    .with_min_inner_size([620.0, 420.0])
+                    .with_resizable(true),
+                |child, _class| {
+                    if child.input(|i| i.viewport().close_requested()) {
+                        keep = false;
+                        return;
+                    }
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(Color32::from_gray(247)).inner_margin(10))
+                        .show(child, |ui| {
+                            egui::ScrollArea::vertical().id_salt("bo_launch_os_scroll").show(ui, |ui| {
+                                let (r, k) = dialog.show_ui(ui, &self.snapshot, self.busy);
+                                req = r;
+                                keep = k;
+                            });
+                        });
+                },
+            );
+            if dialog.open_simulator_requested {
+                self.bayesopt_sim = Some(crate::bayesopt_sim::BayesOptSimDialog::new(&self.snapshot));
+            }
+            if dialog.browse_candidate_requested {
+                let root = std::env::var_os("QF_ROOT")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+                let dir = self
+                    .saved_path
+                    .as_deref()
+                    .and_then(|p| std::path::Path::new(p).parent().map(std::path::Path::to_path_buf))
+                    .unwrap_or_else(|| {
+                        if self.prefs.default_directory.is_empty() {
+                            root.join("examples")
+                        } else {
+                            PathBuf::from(&self.prefs.default_directory)
+                        }
+                    });
+                self.bo_cand_picker = Some((crate::files::FilePicker::new(false, &dir, ""), false));
+            }
+            if keep { self.bayesopt_launch = Some(dialog); }
+            if let Some(r) = req { self.submit(r); }
+        }
+
+        // 4c. Bayesian Optimization Platform Report Window
+        if let Some(mut win) = self.bayesopt_platform.take() {
+            let mut keep = true;
+            let mut req = None;
+            let title = format!(
+                "{} — {} - QingFeng",
+                t("Bayesian Optimization", "贝叶斯优化"),
+                win.bo["table_name"].as_str().unwrap_or("Data Table")
+            );
+            let id = egui::ViewportId::from_hash_of("bayesopt_platform_os_win");
+            ctx.show_viewport_immediate(
+                id,
+                egui::ViewportBuilder::default()
+                    .with_icon(crate::icons::application_icon())
+                    .with_app_id("org.qingfeng.QingFeng")
+                    .with_title(title)
+                    .with_inner_size([1120.0, 760.0])
+                    .with_min_inner_size([760.0, 520.0])
+                    .with_resizable(true),
+                |child, _class| {
+                    if child.input(|i| i.viewport().close_requested()) {
+                        keep = false;
+                        return;
+                    }
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(Color32::from_gray(247)).inner_margin(10))
+                        .show(child, |ui| {
+                            req = win.show_ui(child, ui, self.busy);
+                        });
+                },
+            );
+            if win.browse_candidate_requested {
+                let root = std::env::var_os("QF_ROOT")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+                let dir = self
+                    .saved_path
+                    .as_deref()
+                    .and_then(|p| std::path::Path::new(p).parent().map(std::path::Path::to_path_buf))
+                    .unwrap_or_else(|| {
+                        if self.prefs.default_directory.is_empty() {
+                            root.join("examples")
+                        } else {
+                            PathBuf::from(&self.prefs.default_directory)
+                        }
+                    });
+                self.bo_cand_picker = Some((crate::files::FilePicker::new(false, &dir, ""), true));
+            }
+            if win.open_launch_requested {
+                self.bayesopt_launch = Some(crate::bayesopt_platform::BayesOptLaunchDialog::new(&self.snapshot));
+            }
+            if win.open_simulator_requested {
+                self.bayesopt_sim = Some(crate::bayesopt_sim::BayesOptSimDialog::new(&self.snapshot));
+            }
+            if keep { self.bayesopt_platform = Some(win); }
             if let Some(r) = req { self.submit(r); }
         }
 

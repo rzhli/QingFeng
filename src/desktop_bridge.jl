@@ -766,6 +766,9 @@ end
 
 function _op_run_script(request::DesktopObject, ::String)
     source = _desktop_string(request, "source")
+    if SESSION[].table !== nothing && occursin(r"^\s*Bayesian\s*Optimization\s*\("i, source)
+        return _bo_launch_from_script(SESSION[].table, source)
+    end
     return _desktop_mutate(() -> _desktop_run_script(source))
 end
 
