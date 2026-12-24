@@ -12,6 +12,17 @@ function _doe_number(d, key; default = nothing, optional = false)
     return Float64(v)
 end
 
+function _spec_factors_for_runs(factors::Vector{QFStats.DOEFactor}, runs::Int)
+    return QFStats.DOEFactor[f.kind === :blocking ?
+        QFStats.DOEFactor(name = f.name, kind = :blocking, block_size = f.block_size,
+                          levels = string.(1:max(1, cld(runs, f.block_size)))) : f for f in factors]
+end
+
+function _count_parameters(factors::Vector{QFStats.DOEFactor}, terms::Vector{QFStats.ModelTerm}, runs::Int)
+    facs = _spec_factors_for_runs(factors, runs)
+    return sum(length(QFStats._term_names(t, facs)) for t in terms; init = 0)
+end
+
 function _desktop_design_spec(request)
     rawf = get(request, "factors", nothing)
     rawf isa AbstractVector && 1 <= length(rawf) <= 30 || throw(ArgumentError("Specify 1–30 factors."))
@@ -26,6 +37,40 @@ function _desktop_design_spec(request)
             lo = _doe_number(raw, "low"); hi = _doe_number(raw, "high")
             lo < hi || throw(ArgumentError("$name: low must be less than high."))
             push!(factors, QFStats.continuous_factor(name, lo, hi))
+        elseif kind == "mixture"
+            lo = _doe_number(raw, "low"; default = 0.0); hi = _doe_number(raw, "high"; default = 1.0)
+            0.0 <= lo < hi <= 1.0 + 1e-9 || throw(ArgumentError("$name: mixture bounds must satisfy 0 ≤ low < high ≤ 1."))
+            push!(factors, QFStats.mixture_factor(name, lo, hi))
+        elseif kind == "blocking"
+            bs_raw = get(raw, "block_size", nothing)
+            if bs_raw === nothing || (bs_raw isa AbstractString && isempty(strip(bs_raw)))
+                bs_raw = get(raw, "low", nothing)
+            end
+            if bs_raw === nothing || (bs_raw isa AbstractString && isempty(strip(bs_raw)))
+                lv_raw = get(raw, "levels", Any[])
+                bs_raw = (lv_raw isa AbstractVector && !isempty(lv_raw)) ? lv_raw[1] : 4
+            end
+            bs_num = _doe_number(Dict("runs per block" => bs_raw), "runs per block")
+            (isinteger(bs_num) && 1 <= bs_num <= 2000) || throw(ArgumentError("$name: runs per block must be an integer between 1 and 2000."))
+            push!(factors, QFStats.blocking_factor(name, Int(bs_num)))
+        elseif kind == "constant"
+            val_raw = get(raw, "low", nothing)
+            if val_raw === nothing || (val_raw isa AbstractString && isempty(strip(val_raw)))
+                lv_raw = get(raw, "levels", Any[])
+                val_raw = (lv_raw isa AbstractVector && !isempty(lv_raw)) ? lv_raw[1] : "0"
+            end
+            parsed = val_raw isa Real && !(val_raw isa Bool) ? Float64(val_raw) :
+                     val_raw isa AbstractString ? tryparse(Float64, strip(val_raw)) : nothing
+            if parsed !== nothing && isfinite(parsed)
+                push!(factors, QFStats.constant_factor(name, parsed))
+            else
+                push!(factors, QFStats.constant_factor(name, string(val_raw)))
+            end
+        elseif kind == "uncontrolled"
+            lo = _doe_number(raw, "low"; default = -1.0, optional = true)
+            hi = _doe_number(raw, "high"; default = 1.0, optional = true)
+            isnan(lo) && (lo = -1.0); isnan(hi) && (hi = 1.0)
+            push!(factors, QFStats.uncontrolled_factor(name, lo, hi))
         elseif kind in ("categorical", "discrete_numeric")
             lv = _desktop_names(raw, "levels")
             2 <= length(lv) <= 20 || throw(ArgumentError("$name needs 2–20 distinct levels."))
@@ -39,6 +84,15 @@ function _desktop_design_spec(request)
         else
             throw(ArgumentError("Unsupported factor kind '$kind'."))
         end
+    end
+    mix_idx = findall(f -> f.kind === :mixture, factors)
+    has_mixture = !isempty(mix_idx)
+    if has_mixture
+        length(mix_idx) >= 2 || throw(ArgumentError("A mixture design requires at least two mixture factors."))
+        lo_sum = sum(factors[i].low for i in mix_idx)
+        hi_sum = sum(factors[i].high for i in mix_idx)
+        (lo_sum <= 1.0 + 1e-8 && hi_sum >= 1.0 - 1e-8) ||
+            throw(ArgumentError("Mixture factor bounds are infeasible: sum(low) must be ≤ 1 and sum(high) must be ≥ 1."))
     end
     rawr = get(request, "responses", Any[])
     rawr isa AbstractVector && length(rawr) <= 50 || throw(ArgumentError("Specify at most 50 responses."))
@@ -68,6 +122,7 @@ function _desktop_design_spec(request)
             all(v -> v isa Integer && !(v isa Bool) && 0 <= v <= 4, raw) || throw(ArgumentError("Term powers must be integers from 0 to 4."))
             idx = findall(>(0), raw)
             for i in idx
+                QFStats._is_passive(factors[i]) && throw(ArgumentError("$(factors[i].name): constant and uncontrolled factors cannot appear in model terms."))
                 factors[i].kind == :continuous || raw[i] == 1 || throw(ArgumentError("Only continuous factors support polynomial powers."))
             end
             term = isempty(idx) ? QFStats.intercept_term() : QFStats.ModelTerm(idx, Int.(raw[idx]))
@@ -76,14 +131,39 @@ function _desktop_design_spec(request)
         return parsed_terms
     end
     k = length(factors)
-    defaults = vcat([zeros(Int, k)], [[Int(j == i) for j in 1:k] for i in 1:k])
+    active_idx = [i for i in 1:k if !QFStats._is_passive(factors[i])]
+    defaults = has_mixture ?
+        [[Int(j == i) for j in 1:k] for i in active_idx] :
+        vcat([zeros(Int, k)], [[Int(j == i) for j in 1:k] for i in active_idx])
     terms = terms_from("terms", defaults)
-    isempty(terms) && throw(ArgumentError("Include at least an intercept in the model."))
-    any(t -> all(==(0), t.powers), terms) || throw(ArgumentError("The model requires an intercept."))
+    isempty(terms) && throw(ArgumentError("Include at least one term in the model."))
+    has_intercept = any(t -> all(==(0), t.powers), terms)
+    if !has_mixture
+        has_intercept || throw(ArgumentError("The model requires an intercept."))
+    elseif has_intercept
+        # Check if all mixture main effects are also present (collinear with intercept)
+        all_mix_main = all(m -> any(t -> t.factors == [m] && t.powers == [1], terms), mix_idx)
+        all_mix_main && throw(ArgumentError("A mixture model with all mixture main effects cannot also include an intercept; remove the intercept term."))
+    end
     aliases = terms_from("alias_terms", Any[])
-    parameters = sum(length(QFStats._term_names(t, factors)) for t in terms)
+    # Determine minimum runs and recommended runs accounting for blocking factors
+    min_runs = 1
+    while min_runs <= 2000 && min_runs < _count_parameters(factors, terms, min_runs)
+        min_runs += 1
+    end
+    min_runs <= 2000 || throw(ArgumentError("Model requires more than 2000 runs."))
+    rec_runs = max(min_runs + 2, 2 * max(1, length(active_idx)) + 2)
+    block_factors = [f for f in factors if f.kind === :blocking]
+    if length(block_factors) == 1 && block_factors[1].block_size > 1
+        bs = block_factors[1].block_size
+        rec_runs = max(2 * bs, cld(rec_runs, bs) * bs)
+    end
+    while rec_runs <= 2000 && rec_runs < _count_parameters(factors, terms, rec_runs)
+        rec_runs += 1
+    end
+    parameters = _count_parameters(factors, terms, min_runs)
     parameters <= 100 || throw(ArgumentError("This desktop builder currently supports at most 100 model parameters."))
-    return (; factors, responses, terms, aliases, parameters)
+    return (; factors, responses, terms, aliases, parameters, min_runs, rec_runs, has_mixture, mix_idx)
 end
 
 # Constraints are expressed in natural factor units; only the model matrix is
@@ -100,14 +180,15 @@ function _desktop_design_constraints(request, factors)
         c = [_doe_number(Dict("constraint coefficient" => v), "constraint coefficient") for v in rawc]
         any(!iszero, c) || throw(ArgumentError("A linear constraint needs at least one nonzero coefficient."))
         for (i, f) in enumerate(factors)
-            f.kind == :categorical && !iszero(c[i]) && throw(ArgumentError("$(f.name): categorical factors cannot have nonzero linear-constraint coefficients."))
+            !(f.kind in (:continuous, :mixture, :discrete_numeric)) && !iszero(c[i]) &&
+                throw(ArgumentError("$(f.name): $(f.kind) factors cannot have nonzero linear-constraint coefficients."))
         end
         relation = _desktop_string(raw, "relation"; default = "le")
         relation in ("le", "ge") || throw(ArgumentError("Constraint relation must be le or ge."))
         bound = _doe_number(raw, "bound")
         # Normalize to ≤ for feasibility and coordinate interval calculations.
         relation == "ge" && (c = -c; bound = -bound)
-        scale = abs(bound) + sum(abs(c[i]) * max(abs(f.low), abs(f.high)) for (i, f) in enumerate(factors) if f.kind != :categorical)
+        scale = abs(bound) + sum(abs(c[i]) * max(abs(f.low), abs(f.high)) for (i, f) in enumerate(factors) if f.kind in (:continuous, :mixture, :discrete_numeric); init = 0.0)
         isfinite(scale) || throw(ArgumentError("Constraint coefficients or factor ranges are too large."))
         push!(linear, (; coefficients = c, bound, tolerance = 1e-10 * max(1.0, scale)))
     end
@@ -128,11 +209,16 @@ function _desktop_design_constraints(request, factors)
                 idx = findfirst(==(value), f.levels)
                 idx === nothing && throw(ArgumentError("$(f.name): unknown forbidden level '$value'."))
                 push!(coded, Float64(idx))
+            elseif f.kind in (:blocking, :constant, :uncontrolled)
+                push!(coded, nothing)
             else
                 number = _doe_number(Dict("forbidden level" => value), "forbidden level")
                 if f.kind == :continuous
                     f.low <= number <= f.high || throw(ArgumentError("$(f.name): forbidden setting is outside the factor range."))
                     push!(coded, QFStats._code_cont(f, number))
+                elseif f.kind == :mixture
+                    f.low <= number <= f.high || throw(ArgumentError("$(f.name): forbidden setting is outside the mixture range."))
+                    push!(coded, number)
                 else
                     idx = findfirst(==(number), parse.(Float64, f.levels))
                     idx === nothing && throw(ArgumentError("$(f.name): unknown forbidden numeric level '$value'."))
@@ -143,9 +229,15 @@ function _desktop_design_constraints(request, factors)
         any(!isnothing, coded) || throw(ArgumentError("A forbidden combination must specify at least one factor setting."))
         push!(forbidden, coded)
     end
+    mix_idx = findall(f -> f.kind === :mixture, factors)
     natural(row, i) = Float64(QFStats._natural(factors[i], row[i]))
     total(c, row) = sum(c.coefficients[i] * natural(row, i) for i in 1:k if !iszero(c.coefficients[i]); init = 0.0)
     function feasible(row)
+        if !isempty(mix_idx)
+            s = sum(row[i] for i in mix_idx)
+            abs(s - 1.0) <= 1e-6 || return false
+            all(i -> factors[i].low - 1e-8 <= row[i] <= factors[i].high + 1e-8, mix_idx) || return false
+        end
         all(c -> total(c, row) <= c.bound + c.tolerance, linear) || return false
         return !any(settings -> all(settings[i] === nothing || isapprox(row[i], settings[i]; atol = 1e-10, rtol = 0) for i in 1:k), forbidden)
     end
@@ -165,19 +257,106 @@ function _desktop_design_constraints(request, factors)
         lo = clamp(lo, -1.0, 1.0); hi = clamp(hi, -1.0, 1.0)
         return unique(vcat(row[i], lo, hi, (lo + hi) / 2, [v for v in defaults if lo <= v <= hi]))
     end
-    return (; active = !isempty(linear) || !isempty(forbidden), feasible, coordinate_candidates)
+    return (; active = !isempty(linear) || !isempty(forbidden), linear, forbidden, feasible, coordinate_candidates)
 end
 
 function _desktop_constrained_region(factors, constraints)
-    constraints.active || return nothing
+    mix_idx = findall(f -> f.kind === :mixture, factors)
+    has_mixture = !isempty(mix_idx)
+    (constraints.active || has_mixture) || return nothing
+    rng = QFStats.Random.MersenneTwister(321)
+    k = length(factors)
+    if has_mixture
+        # Use Hit-and-Run sampler over all continuous + mixture factors with
+        # simplex equality sum(x_mix) = 1 and any continuous/mixture linear inequalities.
+        cm_idx = [i for i in 1:k if factors[i].kind in (:continuous, :mixture)]
+        cm_pos = Dict(i => pos for (pos, i) in enumerate(cm_idx))
+        d = length(cm_idx)
+        L = Float64[factors[i].low for i in cm_idx]
+        U = Float64[factors[i].high for i in cm_idx]
+        A_rows = Vector{Vector{Float64}}()
+        b_vals = Float64[]
+        # Equality 1: sum of mixture factors == 1
+        eq_row = zeros(Float64, d)
+        for i in mix_idx
+            eq_row[cm_pos[i]] = 1.0
+        end
+        push!(A_rows, eq_row)
+        push!(b_vals, 1.0)
+        nle = 0
+        for c in constraints.linear
+            # Include linear inequalities that only reference continuous/mixture factors
+            if all(i -> iszero(c.coefficients[i]) || haskey(cm_pos, i), 1:k)
+                row_in = zeros(Float64, d)
+                for i in cm_idx
+                    row_in[cm_pos[i]] = c.coefficients[i]
+                end
+                push!(A_rows, row_in)
+                push!(b_vals, c.bound)
+                nle += 1
+            end
+        end
+        Amat = zeros(Float64, length(A_rows), d)
+        for r in eachindex(A_rows), j in 1:d
+            Amat[r, j] = A_rows[r][j]
+        end
+        n_draw = constraints.active ? 6144 : 2048
+        M = QFStats.random_linearly_constrained_uniform(n_draw, Amat, b_vals, L, U, 1, nle, 0;
+                                                        warmup = 60, stride = 20, seed = 321)
+        region = Vector{Float64}[]
+        for r in 1:size(M, 1)
+            length(region) >= 2048 && break
+            row = zeros(Float64, k)
+            for (pos, i) in enumerate(cm_idx)
+                f = factors[i]
+                row[i] = f.kind === :continuous ? QFStats._code_cont(f, M[r, pos]) : M[r, pos]
+            end
+            for i in 1:k
+                f = factors[i]
+                if f.kind in (:categorical, :discrete_numeric)
+                    row[i] = Float64(rand(rng, 1:length(f.levels)))
+                elseif f.kind === :blocking
+                    row[i] = 1.0
+                end
+            end
+            constraints.feasible(row) && push!(region, row)
+        end
+        length(region) >= 64 || throw(ArgumentError("The feasible mixture region is empty or too narrow. Relax the constraints or adjust factor bounds."))
+        # Build candidate pool: mixture extreme vertices + edge midpoints + interior points
+        candidates = deepcopy(region[1:min(256, length(region))])
+        lo_m = Float64[factors[i].low for i in mix_idx]
+        hi_m = Float64[factors[i].high for i in mix_idx]
+        mix_pts = QFStats._mixture_simplex_points(lo_m, hi_m, 64; rng = rng)
+        non_mix = [i for i in 1:k if !(factors[i].kind in (:mixture, :blocking, :constant, :uncontrolled))]
+        for mp in mix_pts
+            for _ in 1:2
+                row = zeros(Float64, k)
+                for (t, i) in enumerate(mix_idx)
+                    row[i] = mp[t]
+                end
+                for i in non_mix
+                    f = factors[i]
+                    row[i] = f.kind === :continuous ? rand(rng, (-1.0, 0.0, 1.0)) : Float64(rand(rng, 1:length(f.levels)))
+                end
+                for i in 1:k
+                    factors[i].kind === :blocking && (row[i] = 1.0)
+                end
+                constraints.feasible(row) && push!(candidates, row)
+            end
+        end
+        unique!(candidates)
+        return (; rows = region, candidates)
+    end
     # Rejection sampling of the independent uniform factor region gives equal
     # density on the feasible region, including mixed nominal/numeric designs.
     # A very narrow region fails explicitly instead of evaluating the box.
-    rng = QFStats.Random.MersenneTwister(321)
     region = Vector{Float64}[]
     attempts = 0
     while length(region) < 2048 && attempts < 500_000
-        row = Float64[f.kind == :continuous ? 2rand(rng)-1 : rand(rng, 1:length(f.levels)) for f in factors]
+        row = Float64[f.kind == :continuous ? 2rand(rng)-1 :
+                      f.kind == :blocking ? 1.0 :
+                      QFStats._is_passive(f) ? 0.0 :
+                      rand(rng, 1:length(f.levels)) for f in factors]
         constraints.feasible(row) && push!(region, row)
         attempts += 1
     end
@@ -191,6 +370,7 @@ function _desktop_constrained_region(factors, constraints)
         row = copy(initial)
         indices = reversed ? reverse(eachindex(factors)) : eachindex(factors)
         for i in indices
+            (factors[i].kind === :blocking || QFStats._is_passive(factors[i])) && continue
             options = constraints.coordinate_candidates(row, i, defaults[i])
             for v in options
                 candidate = copy(row); candidate[i] = v
@@ -337,26 +517,29 @@ function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idr
         constraints.feasible(zeros(length(spec.factors))) || throw(ArgumentError("The factor midpoints violate a constraint; center points cannot be added."))
     end
     if operation == "custom_design_spec"
-        return Dict("parameters" => spec.parameters, "minimum_runs" => spec.parameters,
-            "recommended_runs" => max(spec.parameters + 2, 2 * length(spec.factors) + 2))
+        return Dict("parameters" => spec.parameters, "minimum_runs" => spec.min_runs,
+            "recommended_runs" => spec.rec_runs)
     end
-    runs = _desktop_integer(request, "runs"; min = spec.parameters, max = 2000)
+    runs = _desktop_integer(request, "runs"; min = spec.min_runs, max = 2000)
     (runs + center_points) * (replicates + 1) <= 2000 || throw(ArgumentError("The total (base runs + center points) × (extra replicates + 1) must not exceed 2000."))
     starts = _desktop_integer(request, "starts"; default = 10, min = 1, max = 50)
     seed = _desktop_integer(request, "seed"; default = 12345)
     criterion = Symbol(_desktop_string(request, "criterion"; default = "d"))
+    actual_params = _count_parameters(spec.factors, spec.terms, runs + center_points)
+    runs + center_points >= actual_params || throw(ArgumentError("runs ($(runs + center_points)) must be at least the number of model parameters ($actual_params)."))
     coefficient = _doe_number(request, "coefficient"; default = 1)
     rawcoefficients = get(request, "coefficients", nothing)
     coefficients = if rawcoefficients === nothing
-        fill(coefficient, spec.parameters)
+        fill(coefficient, actual_params)
     else
-        rawcoefficients isa AbstractVector && length(rawcoefficients) == spec.parameters || throw(ArgumentError("Power analysis needs one coefficient per expanded model parameter."))
+        rawcoefficients isa AbstractVector && length(rawcoefficients) == actual_params || throw(ArgumentError("Power analysis needs one coefficient per expanded model parameter."))
         [_doe_number(Dict("anticipated coefficient" => v), "anticipated coefficient") for v in rawcoefficients]
     end
     rmse = _doe_number(request, "rmse"; default = 1)
     alpha = _doe_number(request, "alpha"; default = 0.05)
     rmse > 0 && 0 < alpha < 1 || throw(ArgumentError("RMSE must be positive and significance level must be between 0 and 1."))
     started = time()
+    has_feasible = constraints.active || spec.has_mixture
     res = if evaluating
         previous.result
     else
@@ -366,7 +549,7 @@ function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idr
             fixed_rows = [zeros(length(spec.factors)) for _ in 1:center_points],
             candidate_rows = region === nothing ? nothing : region.candidates,
             region_rows = region === nothing ? nothing : region.rows,
-            feasible = constraints.active ? constraints.feasible : nothing,
+            feasible = has_feasible ? constraints.feasible : nothing,
             coordinate_candidates = constraints.active ? constraints.coordinate_candidates : nothing)
         _desktop_design_extend(base, runs, center_points, replicates, region)
     end
@@ -383,7 +566,7 @@ function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idr
     expected_responses = X * coefficients
     all(isfinite, expected_responses) || throw(ArgumentError("The anticipated model produced non-finite expected responses. Reduce the coefficients."))
     ev = QFStats.evaluate_design(res; alias_terms = spec.aliases, coefficient, coefficients, rmse, alpha)
-    variance = _desktop_design_variance(res; feasible = constraints.active ? constraints.feasible : nothing,
+    variance = _desktop_design_variance(res; feasible = has_feasible ? constraints.feasible : nothing,
         coordinate_candidates = constraints.active ? constraints.coordinate_candidates : nothing,
         profile_values = get(request, "profile_values", nothing))
     evaluating || (idref[] += 1)
@@ -398,12 +581,20 @@ end
 
 function _desktop_design_preview(res, id, seconds, ev, variance)
     finite(v) = isfinite(v) ? v : nothing
+    fmt_cell(f, v) = begin
+        nat = QFStats._natural(f, v)
+        ismissing(nat) && return "."
+        if nat isa Float64
+            return string(round(nat; sigdigits = 8))
+        end
+        return string(nat)
+    end
     return Dict("preview_id" => id, "parameters" => ev.parameters, "runs" => length(res.rows),
         "base_runs" => get(res.info, :base_runs, length(res.rows)),
         "center_points" => get(res.info, :center_points, 0), "replicates" => get(res.info, :replicates, 0),
         "region_method" => get(res.info, :region_method, "exact independent uniform-region moments"),
         "columns" => [f.name for f in res.factors],
-        "rows" => [[string(QFStats._natural(f, row[j])) for (j,f) in enumerate(res.factors)] for row in res.rows],
+        "rows" => [[fmt_cell(f, row[j]) for (j,f) in enumerate(res.factors)] for row in res.rows],
         "diagnostics" => Dict("d_efficiency" => ev.d_efficiency, "a_efficiency" => ev.a_efficiency,
             "g_efficiency" => ev.g_efficiency, "average_variance" => variance["average"],
             "seconds" => seconds),
@@ -419,56 +610,46 @@ end
 # avoids displaying the kernel's grid-scaled average as an unscaled average.
 function _desktop_design_variance(res; feasible = nothing, profile_values = nothing, coordinate_candidates = nothing)
     factors = res.factors; k = length(factors)
-    bases = Vector{Int}[]
-    for term in res.terms
-        expanded = [zeros(Int, k)]
-        for (fi, power) in zip(term.factors, term.powers)
-            power == 0 && continue
-            if factors[fi].kind == :continuous
-                for b in expanded; b[fi] = power; end
-            else
-                expanded = [vcat(b[1:fi-1], level, b[fi+1:end]) for b in expanded for level in 1:length(factors[fi].levels)-1]
-            end
-        end
-        append!(bases, expanded)
-    end
-    p = length(bases)
-    moments = ones(p, p)
-    for a in 1:p, b in 1:p, i in 1:k
-        x = bases[a][i]; y = bases[b][i]
-        moment = if factors[i].kind == :continuous
-            isodd(x+y) ? 0.0 : 1/(x+y+1)
-        elseif x == 0 && y == 0
-            1.0
-        elseif x == 0 || y == 0
-            0.0
-        else
-            (x == y ? 2.0 : 1.0) / length(factors[i].levels)
-        end
-        moments[a,b] *= moment
-    end
+    mix_idx = findall(f -> f.kind === :mixture, factors)
+    has_mixture = !isempty(mix_idx)
     X, _ = QFStats.model_matrix(res.rows, factors, res.terms)
     V = QFStats.LinearAlgebra.inv(QFStats.LinearAlgebra.Symmetric(X'X))
     variance(row) = begin
         x = reduce(vcat, (QFStats._term_value(term, factors, row) for term in res.terms))
-        QFStats.LinearAlgebra.dot(x,V*x)
+        QFStats.LinearAlgebra.dot(x, V * x)
     end
     region = get(res.info, :region_rows, nothing)
-    center = Float64[f.kind == :continuous ? 0 : 1 for f in factors]
+    center = Float64[f.kind == :continuous ? 0.0 :
+                     f.kind == :mixture ? 0.5 * (f.low + f.high) :
+                     QFStats._is_passive(f) ? 0.0 : 1.0 for f in factors]
+    if has_mixture && region !== nothing && !isempty(region)
+        for i in mix_idx
+            center[i] = sum(row[i] for row in region) / length(region)
+        end
+    end
     if profile_values !== nothing
         profile_values isa AbstractVector && length(profile_values) == k || throw(ArgumentError("The variance profiler needs one setting per factor."))
         for (i, f) in enumerate(factors)
             raw = profile_values[i]
-            if f.kind == :categorical
+            if QFStats._is_passive(f)
+                center[i] = 0.0
+            elseif f.kind == :categorical
                 raw isa AbstractString || throw(ArgumentError("$(f.name): choose a categorical profile level."))
                 idx = findfirst(==(raw), f.levels)
                 idx === nothing && throw(ArgumentError("$(f.name): unknown profile level '$raw'."))
+                center[i] = Float64(idx)
+            elseif f.kind == :blocking
+                idx = findfirst(==(string(raw)), f.levels)
+                idx === nothing && throw(ArgumentError("$(f.name): unknown block level '$raw'."))
                 center[i] = Float64(idx)
             else
                 number = _doe_number(Dict("profile value" => raw), "profile value")
                 if f.kind == :continuous
                     f.low <= number <= f.high || throw(ArgumentError("$(f.name): profile value is outside the factor range."))
                     center[i] = QFStats._code_cont(f, number)
+                elseif f.kind == :mixture
+                    f.low <= number <= f.high || throw(ArgumentError("$(f.name): profile value is outside the mixture range."))
+                    center[i] = number
                 else
                     idx = findfirst(==(number), parse.(Float64, f.levels))
                     idx === nothing && throw(ArgumentError("$(f.name): unknown numeric profile level '$raw'."))
@@ -477,37 +658,94 @@ function _desktop_design_variance(res; feasible = nothing, profile_values = noth
             end
         end
         feasible === nothing || feasible(center) || throw(ArgumentError("The variance-profiler settings violate a factor constraint."))
-    elseif feasible !== nothing && !feasible(center)
+    elseif feasible !== nothing && !feasible(center) && region !== nothing && !isempty(region)
         center = copy(region[argmin([sum(abs2, row .- center) for row in region])])
     end
     profiles = Any[]
-    for (i,f) in enumerate(factors)
-        f.kind == :continuous || continue
-        coded = collect(range(-1.0,1.0; length=101))
-        if feasible !== nothing
-            if coordinate_candidates !== nothing
-                bounds = coordinate_candidates(center, i, [-1.0, 1.0])
-                coded = collect(range(minimum(bounds), maximum(bounds); length = 101))
+    fixed_strings = [ismissing(QFStats._natural(f, center[j])) ? "" : string(QFStats._natural(f, center[j])) for (j, f) in enumerate(factors)]
+    for (i, f) in enumerate(factors)
+        if f.kind == :continuous
+            coded = collect(range(-1.0, 1.0; length = 101))
+            if feasible !== nothing
+                if coordinate_candidates !== nothing
+                    bounds = coordinate_candidates(center, i, [-1.0, 1.0])
+                    coded = collect(range(minimum(bounds), maximum(bounds); length = 101))
+                end
+                coded = sort!(unique(vcat(coded, center[i])))
+                filter!(v -> feasible([j == i ? v : center[j] for j in 1:k]), coded)
             end
-            coded = sort!(unique(vcat(coded, center[i])))
-            filter!(v -> feasible([j == i ? v : center[j] for j in 1:k]), coded)
+            isempty(coded) && continue
+            values = [variance([j == i ? v : center[j] for j in 1:k]) for v in coded]
+            push!(profiles, Dict("name" => f.name, "x" => QFStats._decode_cont.(Ref(f), coded), "y" => values,
+                "fixed_settings" => fixed_strings))
+        elseif f.kind == :mixture
+            # Cox direction profile: scale other mixture components proportionally to keep sum == 1
+            s_other = 1.0 - center[i]
+            s_other > 1e-12 || continue
+            xs = Float64[]
+            ys = Float64[]
+            for v in sort!(unique(vcat(collect(range(f.low, f.high; length = 101)), center[i])))
+                row = copy(center)
+                row[i] = v
+                scale = (1.0 - v) / s_other
+                for j in mix_idx
+                    j == i && continue
+                    row[j] = center[j] * scale
+                end
+                (feasible === nothing || feasible(row)) || continue
+                push!(xs, v)
+                push!(ys, variance(row))
+            end
+            length(xs) >= 2 || continue
+            push!(profiles, Dict("name" => f.name, "x" => xs, "y" => ys, "fixed_settings" => fixed_strings))
         end
-        isempty(coded) && continue
-        values = [variance([j == i ? v : center[j] for j in 1:k]) for v in coded]
-        push!(profiles, Dict("name"=>f.name, "x"=>QFStats._decode_cont.(Ref(f),coded), "y"=>values,
-            "fixed_settings" => [string(QFStats._natural(f, center[j])) for (j,f) in enumerate(factors)]))
     end
     # Reproducible FDS sample. It describes the continuous region rather than
     # over-weighting its boundary with a coarse equally spaced grid.
     rng = QFStats.Random.MersenneTwister(321)
     if region === nothing
-        region = [Float64[f.kind == :continuous ? 2rand(rng)-1 : rand(rng,1:length(f.levels)) for f in factors] for _ in 1:2048]
+        region = has_mixture ? QFStats._region_rows(factors; max_points = 2048, rng = rng) :
+            [Float64[f.kind == :continuous ? 2rand(rng)-1 :
+                     QFStats._is_passive(f) ? 0.0 :
+                     rand(rng, 1:max(1, length(f.levels))) for f in factors] for _ in 1:2048]
     end
     quantiles = sort!(variance.(region))
-    keep = unique(round.(Int,range(1,length(quantiles);length=101)))
-    average = feasible === nothing ? QFStats.LinearAlgebra.tr(V*moments) : sum(quantiles) / length(quantiles)
-    return Dict("average"=>average,"profiles"=>profiles,
-        "profile_values" => [string(QFStats._natural(f, center[i])) for (i,f) in enumerate(factors)],
+    keep = unique(round.(Int, range(1, length(quantiles); length = 101)))
+    average = if feasible !== nothing || has_mixture
+        sum(quantiles) / length(quantiles)
+    else
+        bases = Vector{Int}[]
+        for term in res.terms
+            expanded = [zeros(Int, k)]
+            for (fi, power) in zip(term.factors, term.powers)
+                power == 0 && continue
+                if factors[fi].kind == :continuous
+                    for b in expanded; b[fi] = power; end
+                else
+                    expanded = [vcat(b[1:fi-1], level, b[fi+1:end]) for b in expanded for level in 1:max(0, length(factors[fi].levels)-1)]
+                end
+            end
+            append!(bases, expanded)
+        end
+        p = length(bases)
+        moments = ones(p, p)
+        for a in 1:p, b in 1:p, i in 1:k
+            x = bases[a][i]; y = bases[b][i]
+            moment = if factors[i].kind == :continuous
+                isodd(x+y) ? 0.0 : 1/(x+y+1)
+            elseif x == 0 && y == 0
+                1.0
+            elseif x == 0 || y == 0
+                0.0
+            else
+                (x == y ? 2.0 : 1.0) / max(1, length(factors[i].levels))
+            end
+            moments[a,b] *= moment
+        end
+        QFStats.LinearAlgebra.tr(V * moments)
+    end
+    return Dict("average" => average, "profiles" => profiles,
+        "profile_values" => fixed_strings,
         "profile_variance" => variance(center),
-        "fds"=>Dict("x"=>(keep.-1)./(length(quantiles)-1),"y"=>quantiles[keep]))
+        "fds" => Dict("x" => (keep .- 1) ./ max(1, length(quantiles) - 1), "y" => quantiles[keep]))
 end

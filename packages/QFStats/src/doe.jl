@@ -64,11 +64,22 @@ discrete_numeric_factor(name, values::AbstractVector{<:Real}) =
     (length(values) >= 2 || throw(ArgumentError("A discrete numeric factor needs at least 2 values."));
      DOEFactor(name = string(name), kind = :discrete_numeric, low = Float64(minimum(values)),
                high = Float64(maximum(values)), levels = string.(sort(Float64.(values)))))
+function mixture_factor(name, low::Real = 0.0, high::Real = 1.0; changes::Symbol = :easy)
+    (isfinite(low) && isfinite(high) && 0.0 <= low < high <= 1.0 + 1e-9) ||
+        throw(ArgumentError("Mixture factor bounds must satisfy 0 <= low < high <= 1."))
+    return DOEFactor(name = string(name), kind = :mixture, low = Float64(low), high = Float64(high), changes = changes)
+end
+constant_factor(name, value = 0.0) =
+    DOEFactor(name = string(name), kind = :constant, low = value isa Real ? Float64(value) : NaN,
+              high = value isa Real ? Float64(value) : NaN, levels = [string(value)])
+uncontrolled_factor(name, low::Real = -1.0, high::Real = 1.0) =
+    DOEFactor(name = string(name), kind = :uncontrolled, low = Float64(low), high = Float64(high))
 
-_nlevels(f::DOEFactor) = f.kind === :continuous ? max(2, length(f.levels)) :
-                         f.kind === :blocking ? 0 : length(f.levels)
-_is_cont(f::DOEFactor) = f.kind === :continuous
+_nlevels(f::DOEFactor) = f.kind in (:continuous, :mixture) ? max(2, length(f.levels)) :
+                         f.kind in (:blocking, :constant, :uncontrolled) ? max(length(f.levels), 0) : length(f.levels)
+_is_cont(f::DOEFactor) = f.kind in (:continuous, :mixture)
 _is_nominal(f::DOEFactor) = f.kind in (:categorical, :blocking, :discrete_numeric)
+_is_passive(f::DOEFactor) = f.kind in (:constant, :uncontrolled)
 
 """
     DOEResponse / doe_response(name; goal = :maximize, lower, upper, importance)
@@ -110,7 +121,7 @@ of the continuous factors (response surface).
 main_effects_model(k::Integer) = vcat([intercept_term()], [main_effect(i) for i in 1:k])
 interactions_model(k::Integer) = vcat(main_effects_model(k), [interaction(i, j) for i in 1:k for j in (i + 1):k])
 rsm_model(factors::AbstractVector{DOEFactor}) =
-    vcat(interactions_model(length(factors)), [quadratic(i) for i in eachindex(factors) if _is_cont(factors[i])])
+    vcat(interactions_model(length(factors)), [quadratic(i) for i in eachindex(factors) if factors[i].kind === :continuous])
 
 function term_label(t::ModelTerm, factors::AbstractVector{DOEFactor})
     _is_intercept(t) && return "Intercept"
@@ -125,9 +136,10 @@ end
 
 # Coding ------------------------------------------------------------------------------------
 
-# coded value(s) of one factor setting: continuous → scalar in [-1, 1]; nominal → effect-coded vector
-_code_cont(f::DOEFactor, v::Real) = f.high == f.low ? 0.0 : 2 * (v - f.low) / (f.high - f.low) - 1
-_decode_cont(f::DOEFactor, c::Real) = f.low + (c + 1) / 2 * (f.high - f.low)
+# coded value(s) of one factor setting: continuous → scalar in [-1, 1];
+# mixture → natural proportion in [low, high]; nominal → effect-coded vector
+_code_cont(f::DOEFactor, v::Real) = f.kind === :mixture ? Float64(v) : (f.high == f.low ? 0.0 : 2 * (v - f.low) / (f.high - f.low) - 1)
+_decode_cont(f::DOEFactor, c::Real) = f.kind === :mixture ? Float64(c) : (f.low + (c + 1) / 2 * (f.high - f.low))
 
 function _effect_code(k::Int, level::Int)
     v = zeros(k - 1)
@@ -296,12 +308,18 @@ const _PAT_MINUS = "−"
 function _pattern(factors, row::Vector{Float64}; axial = NaN)
     io = IOBuffer()
     for (i, f) in enumerate(factors)
-        if _is_cont(f)
+        if f.kind === :mixture
+            print(io, round(row[i]; digits = 2))
+        elseif f.kind === :continuous
             c = row[i]
             s = c == -1 ? _PAT_MINUS : c == 1 ? "+" : c == 0 ? "0" :
                 (!isnan(axial) && isapprox(abs(c), axial; atol = 1e-9)) ? (c < 0 ? "a" : "A") :
                 string(round(c; digits = 2))
             print(io, s)
+        elseif f.kind === :constant
+            print(io, "C")
+        elseif f.kind === :uncontrolled
+            print(io, "U")
         else
             print(io, Int(row[i]))
         end
@@ -310,8 +328,11 @@ function _pattern(factors, row::Vector{Float64}; axial = NaN)
 end
 
 function _natural(f::DOEFactor, c::Float64)
-    _is_cont(f) && return _decode_cont(f, c)
+    f.kind === :mixture && return c
+    f.kind === :continuous && return _decode_cont(f, c)
     f.kind === :blocking && return Int(c)
+    f.kind === :constant && return isempty(f.levels) ? f.low : (isnan(f.low) ? f.levels[1] : f.low)
+    f.kind === :uncontrolled && return missing
     f.kind === :discrete_numeric && return parse(Float64, f.levels[Int(c)])
     return f.levels[Int(c)]
 end
@@ -337,17 +358,43 @@ function _design_table(name::String, factors, responses, rows, patterns, script,
     push!(cols, Column("Pattern", patterns))
     for (i, f) in enumerate(factors)
         vals = Any[_natural(f, r[i]) for r in rows]
-        if _is_cont(f) || f.kind === :discrete_numeric
-            c = Column(f.name, Float64[Float64(v) for v in vals])
+        if f.kind === :mixture
+            props = ColumnProperty[DesignRole("Mixture"), Coding(f.low, f.high)]
+            c = Column(f.name, Float64[Float64(v) for v in vals]; properties = props)
+        elseif f.kind === :continuous
+            props = ColumnProperty[DesignRole("Continuous"), Coding(f.low, f.high)]
+            c = Column(f.name, Float64[Float64(v) for v in vals]; properties = props)
+        elseif f.kind === :discrete_numeric
+            props = ColumnProperty[DesignRole("Discrete Numeric")]
+            c = Column(f.name, Float64[Float64(v) for v in vals]; properties = props)
         elseif f.kind === :blocking
-            c = Column(f.name, Int[Int(v) for v in vals])
+            props = ColumnProperty[DesignRole("Blocking")]
+            c = Column(f.name, Int[Int(v) for v in vals]; properties = props)
+        elseif f.kind === :constant
+            props = ColumnProperty[DesignRole("Constant")]
+            if !isnan(f.low)
+                c = Column(f.name, fill(f.low, length(rows)); properties = props)
+            else
+                c = Column(f.name, fill(isempty(f.levels) ? "" : f.levels[1], length(rows)); properties = props)
+            end
+        elseif f.kind === :uncontrolled
+            props = ColumnProperty[DesignRole("Uncontrolled")]
+            c = Column(f.name, Vector{Union{Missing,Float64}}(missing, length(rows)); properties = props)
         else
-            c = Column(f.name, String[String(v) for v in vals])
+            props = ColumnProperty[DesignRole("Categorical")]
+            c = Column(f.name, String[String(v) for v in vals]; properties = props)
         end
         push!(cols, c)
     end
     for r in responses
-        push!(cols, Column(r.name, Vector{Union{Missing,Float64}}(missing, length(rows))))
+        rprops = ColumnProperty[]
+        gmap = Dict(:maximize => "Maximize", :minimize => "Minimize", :match_target => "Match Target", :none => "None")
+        if isfinite(r.lower) && isfinite(r.upper) && r.lower < r.upper
+            push!(rprops, ResponseLimits(goal = get(gmap, r.goal, "Maximize"),
+                                         lower = r.lower, middle = 0.5 * (r.lower + r.upper), upper = r.upper,
+                                         importance = isfinite(r.importance) ? r.importance : nothing))
+        end
+        push!(cols, Column(r.name, Vector{Union{Missing,Float64}}(missing, length(rows)); properties = rprops))
     end
     dt = DataTable(name; columns = cols)
     for f in factors
@@ -359,8 +406,11 @@ function _design_table(name::String, factors, responses, rows, patterns, script,
     push!(dt.table_scripts, TableScript("DOE Dialog", script))
     push!(dt.table_scripts, TableScript("Model", model_script))
     dt.metadata["doe"] = Dict{String,Any}(
-        "factors" => [Dict("name" => f.name, "kind" => string(f.kind), "low" => f.low, "high" => f.high,
-                           "levels" => f.levels, "changes" => string(f.changes)) for f in factors],
+        "factors" => [Dict("name" => f.name, "kind" => string(f.kind),
+                           "low" => isnan(f.low) ? nothing : f.low,
+                           "high" => isnan(f.high) ? nothing : f.high,
+                           "levels" => f.levels, "block_size" => f.block_size,
+                           "changes" => string(f.changes)) for f in factors],
         "responses" => [Dict("name" => r.name, "goal" => string(r.goal), "lower" => r.lower,
                              "upper" => r.upper, "importance" => r.importance) for r in responses])
     return dt
@@ -386,6 +436,13 @@ function _factor_script(f::DOEFactor; list_levels::Bool = false)
         return "Add Factor(Categorical, {" * join(["\"$l\"" for l in f.levels], ", ") * "}, \"$(f.name)\", $(_changes_code(f.changes)))"
     elseif f.kind === :blocking
         return "Add Factor(Blocking, $(f.block_size), \"$(f.name)\")"
+    elseif f.kind === :mixture
+        return "Add Factor(Mixture, $(_num(f.low)), $(_num(f.high)), \"$(f.name)\", $(_changes_code(f.changes)))"
+    elseif f.kind === :constant
+        vstr = isnan(f.low) ? "\"$(isempty(f.levels) ? "" : f.levels[1])\"" : _num(f.low)
+        return "Add Factor(Constant, $vstr, \"$(f.name)\")"
+    elseif f.kind === :uncontrolled
+        return "Add Factor(Uncontrolled, $(_num(f.low)), $(_num(f.high)), \"$(f.name)\")"
     end
     return "Add Factor(Discrete Numeric, {" * join(f.levels, ", ") * "}, \"$(f.name)\", $(_changes_code(f.changes)))"
 end
@@ -400,6 +457,7 @@ end
 
 function model_script(factors, terms::AbstractVector{ModelTerm}, responses; rs::Bool = false)
     effects = String[]
+    has_intercept = any(_is_intercept, terms)
     for t in terms
         _is_intercept(t) && continue
         parts = String[]
@@ -407,11 +465,16 @@ function model_script(factors, terms::AbstractVector{ModelTerm}, responses; rs::
             push!(parts, QFData._colref(factors[f].name))
         end
         e = join(parts, " * ")
-        rs && length(parts) == 1 && _is_cont(factors[t.factors[1]]) && (e *= " & RS")
+        if length(parts) == 1
+            f1 = factors[t.factors[1]]
+            rs && f1.kind === :continuous && (e *= " & RS")
+            f1.kind === :mixture && (e *= " & Mixture")
+        end
         push!(effects, e)
     end
     ys = join([QFData._colref(r.name) for r in responses], ", ")
-    return "Fit Model(Effects(" * join(effects, ", ") * "), Y(" * ys * "), Personality(\"Standard Least Squares\"))"
+    no_int = has_intercept ? "" : ", No Intercept(1)"
+    return "Fit Model(Effects(" * join(effects, ", ") * "), Y(" * ys * ")" * no_int * ", Personality(\"Standard Least Squares\"))"
 end
 
 """
@@ -791,28 +854,91 @@ end
 
 # candidate settings per factor for coordinate exchange and for the design region
 function _candidates(f::DOEFactor; grid::Int = 5)
-    _is_cont(f) && return collect(range(-1.0, 1.0; length = grid))
-    return Float64.(1:_nlevels(f))
+    f.kind === :mixture && return collect(range(f.low, f.high; length = grid))
+    f.kind === :continuous && return collect(range(-1.0, 1.0; length = grid))
+    _is_passive(f) && return [0.0]
+    return Float64.(1:max(1, _nlevels(f)))
+end
+
+function _mixture_simplex_points(lo::Vector{Float64}, hi::Vector{Float64}, n_random::Int;
+                                 rng = Random.MersenneTwister(1))
+    m = length(lo)
+    pts = Vector{Float64}[]
+    if m <= 12
+        verts = _extreme_vertices(lo, hi)
+        append!(pts, verts)
+        if !isempty(verts)
+            push!(pts, sum(verts) ./ length(verts))
+            nv = min(length(verts), 24)
+            for i in 1:nv, j in (i + 1):nv
+                push!(pts, 0.5 .* (verts[i] .+ verts[j]))
+            end
+        end
+    end
+    if n_random > 0
+        A = ones(Float64, 1, m)
+        b = [1.0]
+        M = random_linearly_constrained_uniform(n_random, A, b, lo, hi, 1, 0, 0;
+                                                warmup = 40, stride = 15,
+                                                seed = rand(rng, 1:1_000_000))
+        for r in 1:size(M, 1)
+            push!(pts, collect(@view M[r, :]))
+        end
+    end
+    return pts
 end
 
 function _region_rows(factors; grid::Int = 5, max_points::Int = 4096, rng = Random.MersenneTwister(1))
-    sets = [_candidates(f; grid = grid) for f in factors if f.kind !== :blocking]
-    idx = [i for i in eachindex(factors) if factors[i].kind !== :blocking]
-    total = prod(length.(sets))
+    k = length(factors)
+    mix_idx = [i for i in eachindex(factors) if factors[i].kind === :mixture]
+    blocks = [i for i in eachindex(factors) if factors[i].kind === :blocking]
+    if !isempty(mix_idx)
+        lo = Float64[factors[i].low for i in mix_idx]
+        hi = Float64[factors[i].high for i in mix_idx]
+        other_idx = [i for i in eachindex(factors) if !(factors[i].kind in (:blocking, :constant, :uncontrolled, :mixture))]
+        sets = [_candidates(factors[i]; grid = grid) for i in other_idx]
+        m = length(mix_idx)
+        M = random_linearly_constrained_uniform(max_points, ones(Float64, 1, m), [1.0], lo, hi, 1, 0, 0;
+                                                warmup = 40, stride = 15, seed = rand(rng, 1:1_000_000))
+        rows = Vector{Vector{Float64}}(undef, max_points)
+        for r in 1:max_points
+            row = zeros(Float64, k)
+            for (t, i) in enumerate(mix_idx)
+                row[i] = M[r, t]
+            end
+            for (t, i) in enumerate(other_idx)
+                row[i] = rand(rng, sets[t])
+            end
+            for i in blocks
+                row[i] = 1.0
+            end
+            rows[r] = row
+        end
+        return rows
+    end
+    idx = [i for i in eachindex(factors) if !(factors[i].kind in (:blocking, :constant, :uncontrolled))]
+    sets = [_candidates(factors[i]; grid = grid) for i in idx]
+    total = isempty(sets) ? 1 : prod(length.(sets))
     rows = Vector{Float64}[]
     if total <= max_points
-        for combo in Iterators.product(sets...)
-            r = zeros(length(factors))
+        for combo in (isempty(sets) ? ((),) : Iterators.product(sets...))
+            r = zeros(k)
             for (t, i) in enumerate(idx)
                 r[i] = combo[t]
+            end
+            for i in blocks
+                r[i] = 1.0
             end
             push!(rows, r)
         end
     else
         for _ in 1:max_points
-            r = zeros(length(factors))
+            r = zeros(k)
             for (t, i) in enumerate(idx)
                 r[i] = rand(rng, sets[t])
+            end
+            for i in blocks
+                r[i] = 1.0
             end
             push!(rows, r)
         end
@@ -875,14 +1001,26 @@ function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
                        feasible = nothing, coordinate_candidates = nothing)
     criterion in (:d, :i, :bayesian_d) || throw(ArgumentError("criterion must be :d, :i or :bayesian_d."))
     isempty(terms) && throw(ArgumentError("The model needs at least one term."))
-    any(_is_intercept, terms) || throw(ArgumentError("Include the intercept term (Add Term({1, 0}))."))
+    k = length(factors)
+    mix_idx = [i for i in 1:k if factors[i].kind === :mixture]
+    has_mixture = !isempty(mix_idx)
+    if has_mixture
+        length(mix_idx) >= 2 || throw(ArgumentError("A mixture design requires at least two mixture factors."))
+        lo_sum = sum(factors[i].low for i in mix_idx)
+        hi_sum = sum(factors[i].high for i in mix_idx)
+        (lo_sum <= 1.0 + 1e-8 && hi_sum >= 1.0 - 1e-8) ||
+            throw(ArgumentError("Mixture factor bounds are infeasible: sum(low) must be <= 1 and sum(high) must be >= 1."))
+    else
+        any(_is_intercept, terms) || throw(ArgumentError("Include the intercept term (Add Term({1, 0}))."))
+    end
     starts >= 1 || throw(ArgumentError("starts must be positive."))
     runs > length(fixed_rows) || throw(ArgumentError("Specify at least one new run."))
     rng = seed === nothing ? Random.MersenneTwister() : Random.MersenneTwister(seed)
-    k = length(factors)
     cands = [_candidates(f; grid = grid) for f in factors]
     blocks = [i for i in 1:k if factors[i].kind === :blocking]
-    free = [i for i in 1:k if factors[i].kind !== :blocking]
+    passive = [i for i in 1:k if _is_passive(factors[i])]
+    free = [i for i in 1:k if !(factors[i].kind in (:blocking, :constant, :uncontrolled))]
+    non_mix_free = [i for i in free if factors[i].kind !== :mixture]
     # block assignment: consecutive runs per block
     function block_level(i, run)
         return Float64(fld(run - 1, factors[i].block_size) + 1)
@@ -902,15 +1040,21 @@ function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
     runs >= p || throw(ArgumentError("runs ($runs) must be at least the number of model parameters ($p)."))
     if candidate_rows !== nothing
         isempty(candidate_rows) && throw(ArgumentError("The constrained candidate region is empty."))
-        isempty(blocks) || throw(ArgumentError("Constrained candidates do not support blocking factors."))
         all(row -> length(row) == k && all(isfinite, row), candidate_rows) ||
             throw(ArgumentError("Each candidate row must contain one finite coded value per factor."))
         feasible === nothing || all(feasible, candidate_rows) || throw(ArgumentError("A candidate run violates the factor constraints."))
     end
     feasible === nothing || all(feasible, fixed_rows) || throw(ArgumentError("A fixed run violates the factor constraints."))
+    mix_pool = Vector{Float64}[]
+    if has_mixture && candidate_rows === nothing
+        lo_m = Float64[facs[i].low for i in mix_idx]
+        hi_m = Float64[facs[i].high for i in mix_idx]
+        mix_pool = _mixture_simplex_points(lo_m, hi_m, 160; rng = rng)
+        isempty(mix_pool) && throw(ArgumentError("The mixture simplex region is empty."))
+    end
     Mreg = zeros(p, p)
     if criterion === :i
-        reg = region_rows === nothing ? _region_rows(facs; grid = grid) : region_rows
+        reg = region_rows === nothing ? _region_rows(facs; grid = grid, rng = rng) : region_rows
         Xr, _ = model_matrix(reg, facs, terms)
         Mreg = Xr' * Xr ./ size(Xr, 1)
     end
@@ -924,12 +1068,117 @@ function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
     score(X) = criterion === :bayesian_d ?
         _bayesian_logdet!(Mbuf, X, prior) :
         criterion === :d ? _xtx_logdet!(Mbuf, X) : -_i_criterion!(Mbuf, Ibuf, X, Mreg)
+    # Prepare bounded pool of candidate rows for fast mixture/constrained row exchange
+    cand_pool = if has_mixture && candidate_rows !== nothing
+        nc = length(candidate_rows)
+        nc <= 200 ? candidate_rows : candidate_rows[Random.randperm(rng, nc)[1:200]]
+    else
+        nothing
+    end
+    function _make_start_row(r::Int)
+        if candidate_rows !== nothing
+            row = copy(rand(rng, candidate_rows))
+            for i in blocks
+                row[i] = block_level(i, r)
+            end
+            for i in passive
+                row[i] = 0.0
+            end
+            return row
+        elseif has_mixture
+            row = zeros(Float64, k)
+            mp = rand(rng, mix_pool)
+            for (t, i) in enumerate(mix_idx)
+                row[i] = mp[t]
+            end
+            for i in non_mix_free
+                row[i] = rand(rng, cands[i])
+            end
+            for i in blocks
+                row[i] = block_level(i, r)
+            end
+            return row
+        else
+            return Float64[i in blocks ? block_level(i, r) : i in passive ? 0.0 : rand(rng, cands[i]) for i in 1:k]
+        end
+    end
+    function _try_mixture_moves!(X::Matrix{Float64}, rows::Vector{Vector{Float64}}, r::Int,
+                                 obj_fn, cur::Float64)
+        best_s = cur
+        improved_here = false
+        row_r = rows[r]
+        orig = copy(row_r)
+        best_row = copy(row_r)
+        # 1. Pool exchange (either full free row from constrained cand_pool or mixture subvector from mix_pool)
+        if cand_pool !== nothing
+            for cand in cand_pool
+                for i in free
+                    row_r[i] = cand[i]
+                end
+                feasible === nothing || feasible(row_r) || continue
+                _fill_model_row!(X, r, facs, search_terms, row_r, rowbuf, buf1, buf2)
+                s = obj_fn()
+                if s > best_s + 1e-10
+                    best_s = s
+                    copyto!(best_row, row_r)
+                    improved_here = true
+                end
+            end
+            copyto!(row_r, best_row)
+            _fill_model_row!(X, r, facs, search_terms, row_r, rowbuf, buf1, buf2)
+        elseif !isempty(mix_pool)
+            for mp in mix_pool
+                for (t, i) in enumerate(mix_idx)
+                    row_r[i] = mp[t]
+                end
+                feasible === nothing || feasible(row_r) || continue
+                _fill_model_row!(X, r, facs, search_terms, row_r, rowbuf, buf1, buf2)
+                s = obj_fn()
+                if s > best_s + 1e-10
+                    best_s = s
+                    copyto!(best_row, row_r)
+                    improved_here = true
+                end
+            end
+            copyto!(row_r, best_row)
+            _fill_model_row!(X, r, facs, search_terms, row_r, rowbuf, buf1, buf2)
+        end
+        # 2. Pairwise simplex exchange along (a, b) keeping x_a + x_b constant
+        nm = length(mix_idx)
+        for ia in 1:nm, ib in (ia + 1):nm
+            a = mix_idx[ia]; b = mix_idx[ib]
+            xa0 = row_r[a]; xb0 = row_r[b]
+            s_ab = xa0 + xb0
+            lo_a = max(facs[a].low, s_ab - facs[b].high)
+            hi_a = min(facs[a].high, s_ab - facs[b].low)
+            hi_a > lo_a + 1e-12 || continue
+            best_a = xa0
+            for v in range(lo_a, hi_a; length = grid)
+                row_r[a] = v
+                row_r[b] = s_ab - v
+                feasible === nothing || feasible(row_r) || continue
+                _fill_model_row!(X, r, facs, search_terms, row_r, rowbuf, buf1, buf2)
+                s = obj_fn()
+                if s > best_s + 1e-10
+                    best_s = s
+                    best_a = v
+                    improved_here = true
+                end
+            end
+            row_r[a] = best_a
+            row_r[b] = s_ab - best_a
+            _fill_model_row!(X, r, facs, search_terms, row_r, rowbuf, buf1, buf2)
+        end
+        if !improved_here
+            copyto!(row_r, orig)
+            _fill_model_row!(X, r, facs, search_terms, row_r, rowbuf, buf1, buf2)
+        end
+        return best_s, improved_here
+    end
     best_rows = Vector{Float64}[]
     best_score = -Inf
     for _ in 1:starts
-        added = candidate_rows === nothing ?
-            [Float64[i in blocks ? block_level(i, r) : rand(rng, cands[i]) for i in 1:k] for r in length(fixed_rows)+1:runs] :
-            [copy(rand(rng, candidate_rows)) for _ in length(fixed_rows)+1:runs]
+        added = [_make_start_row(r) for r in length(fixed_rows)+1:runs]
         rows = vcat(deepcopy(fixed_rows), added)
         X, _ = model_matrix(rows, facs, search_terms)
         # A singular old design may need several coordinates to change before
@@ -951,18 +1200,23 @@ function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
                 return 2.0 * s
             end
             for _ in 1:5
-                for r in length(fixed_rows)+1:runs, i in free
-                    bestv, bests = rows[r][i], ridge_score()
-                    values = coordinate_candidates === nothing ? cands[i] : coordinate_candidates(rows[r], i, cands[i])
-                    for v in values
-                        rows[r][i] = v
-                        feasible === nothing || feasible(rows[r]) || continue
-                        _fill_model_row!(X, r, facs, search_terms, rows[r], rowbuf, buf1, buf2)
-                        s = ridge_score()
-                        s > bests + 1e-10 && ((bestv, bests) = (v, s))
+                for r in length(fixed_rows)+1:runs
+                    if has_mixture
+                        _try_mixture_moves!(X, rows, r, ridge_score, ridge_score())
                     end
-                    rows[r][i] = bestv
-                    _fill_model_row!(X, r, facs, search_terms, rows[r], rowbuf, buf1, buf2)
+                    for i in non_mix_free
+                        bestv, bests = rows[r][i], ridge_score()
+                        values = coordinate_candidates === nothing ? cands[i] : coordinate_candidates(rows[r], i, cands[i])
+                        for v in values
+                            rows[r][i] = v
+                            feasible === nothing || feasible(rows[r]) || continue
+                            _fill_model_row!(X, r, facs, search_terms, rows[r], rowbuf, buf1, buf2)
+                            s = ridge_score()
+                            s > bests + 1e-10 && ((bestv, bests) = (v, s))
+                        end
+                        rows[r][i] = bestv
+                        _fill_model_row!(X, r, facs, search_terms, rows[r], rowbuf, buf1, buf2)
+                    end
                 end
                 LinearAlgebra.rank(main_X) == p && break
             end
@@ -974,25 +1228,34 @@ function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
         while improved && passes < 50
             improved = false
             passes += 1
-            for r in length(fixed_rows)+1:runs, i in free
-                orig = rows[r][i]
-                bestv, bests = orig, cur
-                values = coordinate_candidates === nothing ? cands[i] : coordinate_candidates(rows[r], i, cands[i])
-                for v in values
-                    v == orig && continue
-                    rows[r][i] = v
-                    feasible === nothing || feasible(rows[r]) || continue
-                    _fill_model_row!(X, r, facs, search_terms, rows[r], rowbuf, buf1, buf2)
-                    s = score(X)
-                    if s > bests + 1e-10
-                        bestv, bests = v, s
+            for r in length(fixed_rows)+1:runs
+                if has_mixture
+                    cur_new, imp_m = _try_mixture_moves!(X, rows, r, () -> score(X), cur)
+                    if imp_m
+                        cur = cur_new
+                        improved = true
                     end
                 end
-                rows[r][i] = bestv
-                _fill_model_row!(X, r, facs, search_terms, rows[r], rowbuf, buf1, buf2)
-                if bests > cur + 1e-10
-                    cur = bests
-                    improved = true
+                for i in non_mix_free
+                    orig = rows[r][i]
+                    bestv, bests = orig, cur
+                    values = coordinate_candidates === nothing ? cands[i] : coordinate_candidates(rows[r], i, cands[i])
+                    for v in values
+                        v == orig && continue
+                        rows[r][i] = v
+                        feasible === nothing || feasible(rows[r]) || continue
+                        _fill_model_row!(X, r, facs, search_terms, rows[r], rowbuf, buf1, buf2)
+                        s = score(X)
+                        if s > bests + 1e-10
+                            bestv, bests = v, s
+                        end
+                    end
+                    rows[r][i] = bestv
+                    _fill_model_row!(X, r, facs, search_terms, rows[r], rowbuf, buf1, buf2)
+                    if bests > cur + 1e-10
+                        cur = bests
+                        improved = true
+                    end
                 end
             end
         end

@@ -42,15 +42,15 @@ impl CustomDesign {
             self.profile_values = self
                 .factors
                 .iter()
-                .map(|f| {
-                    if f.kind == "continuous" {
-                        ((f.low.parse::<f64>().unwrap_or(-1.0)
-                            + f.high.parse::<f64>().unwrap_or(1.0))
-                            / 2.0)
-                            .to_string()
-                    } else {
-                        f.levels.first().cloned().unwrap_or_default()
-                    }
+                .map(|f| match f.kind.as_str() {
+                    "continuous" | "mixture" => ((f.low.parse::<f64>().unwrap_or(-1.0)
+                        + f.high.parse::<f64>().unwrap_or(1.0))
+                        / 2.0)
+                        .to_string(),
+                    "blocking" => "1".into(),
+                    "constant" => f.low.clone(),
+                    "uncontrolled" => String::new(),
+                    _ => f.levels.first().cloned().unwrap_or_default(),
                 })
                 .collect();
         }
@@ -81,14 +81,34 @@ impl CustomDesign {
             let Some(kind) = f["kind"].as_str() else {
                 return false;
             };
-            if !matches!(kind, "continuous" | "categorical" | "discrete_numeric") {
+            if !matches!(
+                kind,
+                "continuous"
+                    | "categorical"
+                    | "discrete_numeric"
+                    | "blocking"
+                    | "mixture"
+                    | "constant"
+                    | "uncontrolled"
+            ) {
                 return false;
             }
+            let default_low = match kind {
+                "mixture" => "0",
+                "blocking" => "4",
+                "constant" => "0",
+                _ => "-1",
+            };
+            let low = if kind == "blocking" && !f["block_size"].is_null() {
+                text_value(&f["block_size"], default_low)
+            } else {
+                text_value(&f["low"], default_low)
+            };
             restored.factors.push(Factor {
                 name: name.into(),
                 kind: kind.into(),
-                low: text_value(&f["low"], "-1"),
-                high: text_value(&f["high"], "1"),
+                low,
+                high: text_value(&f["high"], if kind == "blocking" || kind == "constant" { "" } else { "1" }),
                 levels: strings(&f["levels"]),
                 units: text_value(&f["units"], ""),
             });
@@ -287,9 +307,11 @@ impl CustomDesign {
                     ui.end_row();
                     for (i, c) in self.linear_constraints.iter_mut().enumerate() {
                         for (j, v) in c.coefficients.iter_mut().enumerate() {
-                            ui.add_enabled_ui(self.factors[j].kind != "categorical", |ui| {
-                                field(ui, v, 68.0)
-                            });
+                            let numeric = matches!(
+                                self.factors[j].kind.as_str(),
+                                "continuous" | "mixture" | "discrete_numeric"
+                            );
+                            ui.add_enabled_ui(numeric, |ui| field(ui, v, 68.0));
                         }
                         egui::ComboBox::from_id_salt(("constraint_relation", i))
                             .width(50.0)
@@ -313,7 +335,17 @@ impl CustomDesign {
                     coefficients: self
                         .factors
                         .iter()
-                        .map(|f| if f.kind == "categorical" { "0" } else { "1" }.into())
+                        .map(|f| {
+                            if matches!(
+                                f.kind.as_str(),
+                                "continuous" | "mixture" | "discrete_numeric"
+                            ) {
+                                "1"
+                            } else {
+                                "0"
+                            }
+                            .into()
+                        })
                         .collect(),
                     relation: "le".into(),
                     bound: "0".into(),
@@ -340,8 +372,13 @@ impl CustomDesign {
                     ui.end_row();
                     for (i, row) in self.disallowed.iter_mut().enumerate() {
                         for (j, v) in row.iter_mut().enumerate() {
-                            if self.factors[j].kind == "continuous" {
+                            if matches!(self.factors[j].kind.as_str(), "continuous" | "mixture") {
                                 field(ui, v, 90.0);
+                            } else if matches!(
+                                self.factors[j].kind.as_str(),
+                                "blocking" | "constant" | "uncontrolled"
+                            ) {
+                                ui.weak(t("Any", "任意"));
                             } else {
                                 egui::ComboBox::from_id_salt(("excluded_level", i, j))
                                     .width(85.0)
@@ -374,12 +411,10 @@ impl CustomDesign {
                 self.disallowed.push(
                     self.factors
                         .iter()
-                        .map(|f| {
-                            if f.kind == "continuous" {
-                                f.low.clone()
-                            } else {
-                                f.levels.first().cloned().unwrap_or_default()
-                            }
+                        .map(|f| match f.kind.as_str() {
+                            "continuous" | "mixture" => f.low.clone(),
+                            "blocking" | "constant" | "uncontrolled" => String::new(),
+                            _ => f.levels.first().cloned().unwrap_or_default(),
                         })
                         .collect(),
                 );
@@ -392,11 +427,19 @@ impl CustomDesign {
 
     pub(super) fn factors_added(&mut self, old_count: usize) {
         let k = self.factors.len();
+        let has_mixture = self.factors.iter().any(|f| f.kind == "mixture");
         if !self.terms.is_empty() {
+            if has_mixture {
+                // Remove intercept if adding a mixture factor creates a Scheffe mixture model
+                self.terms.retain(|t| t.iter().any(|&p| p > 0));
+            }
             for term in &mut self.terms {
                 term.resize(k, 0);
             }
             for i in old_count..k {
+                if self.factors[i].is_passive() {
+                    continue;
+                }
                 let mut term = vec![0; k];
                 term[i] = 1;
                 self.terms.push(term);
@@ -491,9 +534,12 @@ pub(super) fn profile_controls(ui: &mut Ui, factors: &[Factor], values: &mut [St
         let Some(value) = values.get_mut(i) else {
             continue;
         };
+        if f.is_passive() {
+            continue;
+        }
         ui.horizontal(|ui| {
             ui.label(&f.name);
-            if f.kind == "continuous" {
+            if matches!(f.kind.as_str(), "continuous" | "mixture" | "blocking") {
                 field(ui, value, 90.0);
             } else {
                 egui::ComboBox::from_id_salt(("profile_level", i))

@@ -268,4 +268,69 @@ withenv("XDG_CONFIG_HOME" => mktempdir()) do
         @test occursin("empty or too narrow", impossible["error"])
         @test QingFeng._DESKTOP_DESIGN[] === preserved
     end
+
+    @testset "Mixture, Blocking, Constant, and Uncontrolled factor roles" begin
+        # 1. Mixture + Categorical + Continuous D-optimal formulation design
+        mix_factors = [
+            Dict("name" => "PEG", "kind" => "mixture", "low" => "0.01", "high" => "0.05"),
+            Dict("name" => "Helper", "kind" => "mixture", "low" => "0.10", "high" => "0.60"),
+            Dict("name" => "Ionizable", "kind" => "mixture", "low" => "0.10", "high" => "0.60"),
+            Dict("name" => "Structural", "kind" => "mixture", "low" => "0.10", "high" => "0.60"),
+            Dict("name" => "Lipid_Type", "kind" => "categorical", "levels" => ["A", "B", "C"]),
+            continuous("NP_Ratio", 2, 10),
+            continuous("Flow_Rate", 5, 20),
+        ]
+        spec = custom_dispatch("custom_design_spec"; factors = mix_factors)
+        @test spec["ok"]
+        # 4 mixture main effects (no intercept) + 2 categorical df + 2 continuous = 8 parameters
+        @test spec["data"]["parameters"] == 8
+        @test spec["data"]["minimum_runs"] == 8
+        res_mix = custom_dispatch("custom_design_preview"; factors = mix_factors, runs = 12, starts = 4, seed = 42, criterion = "d")
+        @test res_mix["ok"]
+        mdata = res_mix["data"]
+        @test mdata["runs"] == 12
+        @test mdata["parameters"] == 8
+        @test !("Intercept" in mdata["terms"])
+        for row in mdata["rows"]
+            s = sum(parse(Float64, row[j]) for j in 1:4)
+            @test s ≈ 1.0 atol = 1e-5
+            @test 0.01 - 1e-6 <= parse(Float64, row[1]) <= 0.05 + 1e-6
+            for j in 2:4
+                @test 0.10 - 1e-6 <= parse(Float64, row[j]) <= 0.60 + 1e-6
+            end
+            @test row[5] in ("A", "B", "C")
+            @test 2.0 - 1e-6 <= parse(Float64, row[6]) <= 10.0 + 1e-6
+            @test 5.0 - 1e-6 <= parse(Float64, row[7]) <= 20.0 + 1e-6
+        end
+        @test custom_dispatch("custom_design_table"; preview_id = mdata["preview_id"], run_order = "keep_the_same")["ok"]
+        mtable = QingFeng.SESSION[].table
+        @test n_rows(mtable) == 12
+        @test any(p -> p isa QFData.DesignRole && p.role == "Mixture", column(mtable, "PEG").properties)
+
+        # 2. Blocking + Continuous + Constant + Uncontrolled
+        blk_factors = [
+            continuous("Temp", 100, 200),
+            continuous("Time", 10, 30),
+            Dict("name" => "Block", "kind" => "blocking", "low" => "4", "block_size" => "4"),
+            Dict("name" => "Catalyst", "kind" => "constant", "low" => "5.0"),
+            Dict("name" => "Humidity", "kind" => "uncontrolled", "low" => "30", "high" => "70"),
+        ]
+        bspec = custom_dispatch("custom_design_spec"; factors = blk_factors)
+        @test bspec["ok"]
+        res_blk = custom_dispatch("custom_design_preview"; factors = blk_factors, runs = 8, starts = 3, seed = 7)
+        @test res_blk["ok"]
+        bdata = res_blk["data"]
+        @test bdata["runs"] == 8
+        @test sort(unique([row[3] for row in bdata["rows"]])) == ["1", "2"]
+        @test all(row -> parse(Float64, row[4]) == 5.0, bdata["rows"])
+        @test all(row -> row[5] == ".", bdata["rows"])
+        @test custom_dispatch("custom_design_table"; preview_id = bdata["preview_id"], run_order = "keep_the_same")["ok"]
+        btable = QingFeng.SESSION[].table
+        @test n_rows(btable) == 8
+        @test all(==(5.0), column(btable, "Catalyst").data)
+        @test all(ismissing, column(btable, "Humidity").data)
+        @test any(p -> p isa QFData.DesignRole && p.role == "Blocking", column(btable, "Block").properties)
+        @test any(p -> p isa QFData.DesignRole && p.role == "Constant", column(btable, "Catalyst").properties)
+        @test any(p -> p isa QFData.DesignRole && p.role == "Uncontrolled", column(btable, "Humidity").properties)
+    end
 end

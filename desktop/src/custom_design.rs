@@ -48,7 +48,74 @@ struct Factor {
 }
 impl Factor {
     fn value(&self) -> Value {
-        native!({"name":self.name,"kind":self.kind,"low":self.low,"high":self.high,"levels":self.levels,"units":self.units,"changes":"easy"})
+        if self.kind == "blocking" {
+            native!({"name":self.name,"kind":self.kind,"low":self.low,"high":self.high,"block_size":self.low,"levels":self.levels,"units":self.units,"changes":"easy"})
+        } else {
+            native!({"name":self.name,"kind":self.kind,"low":self.low,"high":self.high,"levels":self.levels,"units":self.units,"changes":"easy"})
+        }
+    }
+    fn is_passive(&self) -> bool {
+        matches!(self.kind.as_str(), "constant" | "uncontrolled")
+    }
+    fn normalize_for_kind(&mut self, new_kind: &str) {
+        if self.kind == new_kind {
+            return;
+        }
+        let prev = self.kind.clone();
+        self.kind = new_kind.to_owned();
+        match new_kind {
+            "continuous" => {
+                if prev == "blocking" || prev == "constant" || self.low.trim().is_empty() || self.high.trim().is_empty() {
+                    self.low = "-1".into();
+                    self.high = "1".into();
+                }
+                self.levels.clear();
+            }
+            "mixture" => {
+                let lo = self.low.trim().parse::<f64>().ok();
+                let hi = self.high.trim().parse::<f64>().ok();
+                if !matches!((lo, hi), (Some(a), Some(b)) if (0.0..=1.0).contains(&a) && (0.0..=1.0).contains(&b) && a < b) {
+                    self.low = "0".into();
+                    self.high = "1".into();
+                }
+                self.levels.clear();
+            }
+            "blocking" => {
+                let valid = self.low.trim().parse::<usize>().is_ok_and(|n| (1..=2000).contains(&n));
+                if !valid || prev != "blocking" {
+                    self.low = "4".into();
+                }
+                self.high.clear();
+                self.levels.clear();
+            }
+            "constant" => {
+                if self.low.trim().is_empty() || prev == "continuous" && self.low == "-1" {
+                    self.low = "0".into();
+                }
+                self.high.clear();
+                self.levels.clear();
+            }
+            "uncontrolled" => {
+                if self.low.trim().is_empty() || self.high.trim().is_empty() {
+                    self.low = "-1".into();
+                    self.high = "1".into();
+                }
+                self.levels.clear();
+            }
+            "categorical" => {
+                if self.levels.len() < 2 {
+                    self.levels = vec!["L1".into(), "L2".into()];
+                }
+            }
+            "discrete_numeric" => {
+                let all_num = self.levels.len() >= 2
+                    && self.levels.iter().all(|s| s.trim().parse::<f64>().is_ok());
+                if !all_num {
+                    self.levels = vec!["1".into(), "2".into()];
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -95,6 +162,8 @@ pub struct CustomDesign {
     simulation_trials: u32,
     covariates: Vec<(String, String, String, String, Vec<String>, bool)>,
     covariate_source: String,
+    covariates_open: bool,
+    load_covariates_requested: bool,
 }
 impl Default for CustomDesign {
     fn default() -> Self {
@@ -141,6 +210,8 @@ impl Default for CustomDesign {
             simulation_trials: 1,
             covariates: vec![],
             covariate_source: String::new(),
+            covariates_open: false,
+            load_covariates_requested: false,
         }
     }
 }
@@ -155,10 +226,24 @@ fn goal_label(key: &str) -> &'static str {
 fn kind_label(key: &str) -> &'static str {
     match key {
         "continuous" => t("Continuous", "连续"),
+        "discrete_numeric" => t("Discrete Numeric", "离散数值"),
         "categorical" => t("Categorical", "分类"),
-        _ => t("Discrete Numeric", "离散数值"),
+        "blocking" => t("Blocking", "分区组"),
+        "mixture" => t("Mixture", "混料"),
+        "constant" => t("Constant", "常数"),
+        "uncontrolled" => t("Uncontrolled", "不受控"),
+        _ => t("Continuous", "连续"),
     }
 }
+const ALL_FACTOR_KINDS: [&str; 7] = [
+    "continuous",
+    "discrete_numeric",
+    "categorical",
+    "blocking",
+    "mixture",
+    "constant",
+    "uncontrolled",
+];
 fn field(ui: &mut Ui, value: &mut String, width: f32) {
     let response = ui.add_sized(
         [width, 22.0],
@@ -200,10 +285,6 @@ fn number(v: &Value) -> String {
     v.as_f64()
         .map(|v| format!("{v:.5}"))
         .unwrap_or_else(|| "—".into())
-}
-fn unavailable(ui: &mut Ui, label: &str) {
-    ui.add_enabled(false, egui::Button::new(label))
-        .on_disabled_hover_text(t("Not implemented yet", "尚未实现"));
 }
 impl CustomDesign {
     pub fn screening_defaults() -> Self {
@@ -296,11 +377,17 @@ impl CustomDesign {
             while self.factors.iter().any(|f| f.name == format!("X{i}")) {
                 i += 1;
             }
+            let (low, high) = match kind {
+                "mixture" => ("0".into(), "1".into()),
+                "blocking" => ("4".into(), String::new()),
+                "constant" => ("0".into(), String::new()),
+                _ => ("-1".into(), "1".into()),
+            };
             self.factors.push(Factor {
                 name: format!("X{i}"),
                 kind: kind.into(),
-                low: "-1".into(),
-                high: "1".into(),
+                low,
+                high,
                 levels: (1..=levels)
                     .map(|v| {
                         if kind == "categorical" {
@@ -317,8 +404,15 @@ impl CustomDesign {
     }
     fn main_terms(&self) -> Vec<Vec<u8>> {
         let k = self.factors.len();
-        let mut terms = vec![vec![0; k]];
+        let has_mixture = self.factors.iter().any(|f| f.kind == "mixture");
+        let mut terms = Vec::new();
+        if !has_mixture {
+            terms.push(vec![0; k]);
+        }
         for i in 0..k {
+            if self.factors[i].is_passive() {
+                continue;
+            }
             let mut term = vec![0; k];
             term[i] = 1;
             terms.push(term);
@@ -347,49 +441,70 @@ impl CustomDesign {
                 });
                 section(ui,"factors",t("Factors","因子"),true,|ui| {
                     ui.add_enabled_ui(self.stage==0,|ui|self.factors_ui(ui));
-                    section(ui,"covariates",t("Covariates / Candidate Runs","协变量/候选试验"),false,|ui| {
-                        ui.add_enabled_ui(self.stage == 0, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.button(t("Select Covariate Factors", "选择协变量因子")).clicked() {
-                                    action = Some(native!({"op": "custom_design_covariates"}));
-                                }
-                                if !self.covariate_source.is_empty() {
-                                    ui.weak(format!("{}: {}", t("Source", "来源"), self.covariate_source));
+                    if self.load_covariates_requested {
+                        self.load_covariates_requested = false;
+                        self.covariates_open = true;
+                        action = Some(native!({"op": "custom_design_covariates"}));
+                    }
+                    ui.scope(|ui| {
+                        ui.set_max_width(700.0);
+                        ui.visuals_mut().collapsing_header_frame = true;
+                        let mut header = egui::CollapsingHeader::new(
+                            RichText::new(t("Covariates / Candidate Runs", "协变量/候选试验"))
+                                .strong()
+                                .size(15.0),
+                        )
+                        .id_salt("covariates")
+                        .show_background(true)
+                        .default_open(false);
+                        if self.covariates_open {
+                            header = header.open(Some(true));
+                            self.covariates_open = false;
+                        }
+                        header.show(ui, |ui| {
+                            ui.add_enabled_ui(self.stage == 0, |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui.button(t("Select Covariate Factors", "选择协变量因子")).clicked() {
+                                        action = Some(native!({"op": "custom_design_covariates"}));
+                                    }
+                                    if !self.covariate_source.is_empty() {
+                                        ui.weak(format!("{}: {}", t("Source", "来源"), self.covariate_source));
+                                    }
+                                });
+                                if !self.covariates.is_empty() {
+                                    let mut any_checked = false;
+                                    for (name, kind, low, high, levels, checked) in &mut self.covariates {
+                                        let desc = if kind == "continuous" {
+                                            format!("{name} ({low} .. {high})")
+                                        } else {
+                                            format!("{name} ({})", levels.join(", "))
+                                        };
+                                        ui.checkbox(checked, desc);
+                                        any_checked |= *checked;
+                                    }
+                                    if ui.add_enabled(any_checked, egui::Button::new(t("Add Selected Covariates", "添加所选协变量"))).clicked() {
+                                        let old_count = self.factors.len();
+                                        for (name, kind, low, high, levels, checked) in &mut self.covariates {
+                                            if !*checked { continue; }
+                                            if self.factors.iter().any(|f| f.name == *name) { continue; }
+                                            self.factors.push(Factor {
+                                                name: name.clone(),
+                                                kind: kind.clone(),
+                                                low: low.clone(),
+                                                high: high.clone(),
+                                                levels: levels.clone(),
+                                                units: String::new(),
+                                            });
+                                            *checked = false;
+                                        }
+                                        if self.factors.len() > old_count {
+                                            self.factors_added(old_count);
+                                        }
+                                    }
+                                } else {
+                                    ui.weak(t("Load candidate covariate factors from the active data table.", "从当前活动数据表加载候选协变量因子。"));
                                 }
                             });
-                            if !self.covariates.is_empty() {
-                                let mut any_checked = false;
-                                for (name, kind, low, high, levels, checked) in &mut self.covariates {
-                                    let desc = if kind == "continuous" {
-                                        format!("{name} ({low} .. {high})")
-                                    } else {
-                                        format!("{name} ({})", levels.join(", "))
-                                    };
-                                    ui.checkbox(checked, desc);
-                                    any_checked |= *checked;
-                                }
-                                if ui.add_enabled(any_checked, egui::Button::new(t("Add Selected Covariates", "添加所选协变量"))).clicked() {
-                                    let old_count = self.factors.len();
-                                    for (name, kind, low, high, levels, checked) in &mut self.covariates {
-                                        if !*checked { continue; }
-                                        if self.factors.iter().any(|f| f.name == *name) { continue; }
-                                        self.factors.push(Factor {
-                                            name: name.clone(),
-                                            kind: kind.clone(),
-                                            low: low.clone(),
-                                            high: high.clone(),
-                                            levels: levels.clone(),
-                                            units: String::new(),
-                                        });
-                                        *checked = false;
-                                    }
-                                    if self.factors.len() > old_count {
-                                        self.factors_added(old_count);
-                                    }
-                                }
-                            } else {
-                                ui.weak(t("Load candidate covariate factors from the active data table.", "从当前活动数据表加载候选协变量因子。"));
-                            }
                         });
                     });
                 });
@@ -630,14 +745,25 @@ impl CustomDesign {
                             }
                         });
                     }
-                    for label in [
-                        t("Blocking", "分区组"),
-                        t("Covariate", "协变量"),
-                        t("Mixture", "混料"),
-                        t("Constant", "常数"),
-                        t("Uncontrolled", "不受控"),
-                    ] {
-                        unavailable(ui, label);
+                    if ui.button(t("Blocking", "分区组")).clicked() {
+                        self.add_factors("blocking", 0);
+                        ui.close();
+                    }
+                    if ui.button(t("Covariate", "协变量")).clicked() {
+                        self.load_covariates_requested = true;
+                        ui.close();
+                    }
+                    if ui.button(t("Mixture", "混料")).clicked() {
+                        self.add_factors("mixture", 0);
+                        ui.close();
+                    }
+                    if ui.button(t("Constant", "常数")).clicked() {
+                        self.add_factors("constant", 0);
+                        ui.close();
+                    }
+                    if ui.button(t("Uncontrolled", "不受控")).clicked() {
+                        self.add_factors("uncontrolled", 0);
+                        ui.close();
                     }
                 });
             }
@@ -653,9 +779,10 @@ impl CustomDesign {
             ui.label(t("Add N Factors", "添加因子数"));
             ui.add(egui::DragValue::new(&mut self.factor_count).range(1..=30));
         });
+        let mut role_changed = false;
         box_frame().show(ui, |ui| {
             ui.set_min_height(105.0);
-            ui.set_min_width(700.0);
+            ui.set_min_width(720.0);
             egui::Grid::new("factor_grid")
                 .spacing([5.0, 2.0])
                 .striped(true)
@@ -669,7 +796,7 @@ impl CustomDesign {
                         t("Units", "单位"),
                     ]
                     .into_iter()
-                    .zip([24.0, 150.0, 90.0, 65.0, 230.0, 70.0])
+                    .zip([24.0, 140.0, 125.0, 60.0, 240.0, 65.0])
                     {
                         if screening && label == t("Changes", "更改") {
                             continue;
@@ -686,26 +813,81 @@ impl CustomDesign {
                                 self.factor_selection.remove(&i);
                             }
                         }
-                        field(ui, &mut f.name, 140.0);
-                        ui.label(kind_label(&f.kind));
+                        field(ui, &mut f.name, 130.0);
+                        if screening {
+                            ui.label(kind_label(&f.kind));
+                        } else {
+                            let mut next_kind = f.kind.clone();
+                            egui::ComboBox::from_id_salt(("factor_role", i))
+                                .width(118.0)
+                                .selected_text(kind_label(&f.kind))
+                                .show_ui(ui, |ui| {
+                                    for &k_opt in &ALL_FACTOR_KINDS {
+                                        ui.selectable_value(
+                                            &mut next_kind,
+                                            k_opt.to_owned(),
+                                            kind_label(k_opt),
+                                        );
+                                    }
+                                });
+                            if next_kind != f.kind {
+                                f.normalize_for_kind(&next_kind);
+                                role_changed = true;
+                            }
+                        }
                         if !screening {
                             ui.label(t("Easy", "容易"));
                         }
                         ui.horizontal(|ui| {
-                            if f.kind == "continuous" {
-                                field(ui, &mut f.low, 80.0);
-                                field(ui, &mut f.high, 80.0);
-                            } else {
-                                for level in &mut f.levels {
-                                    field(ui, level, 60.0);
+                            match f.kind.as_str() {
+                                "continuous" | "mixture" | "uncontrolled" => {
+                                    field(ui, &mut f.low, 80.0);
+                                    field(ui, &mut f.high, 80.0);
+                                }
+                                "blocking" => {
+                                    field(ui, &mut f.low, 70.0);
+                                    ui.weak(t("runs/block", "试验/区组"));
+                                }
+                                "constant" => {
+                                    field(ui, &mut f.low, 90.0);
+                                }
+                                _ => {
+                                    for level in &mut f.levels {
+                                        field(ui, level, 56.0);
+                                    }
+                                    if f.levels.len() < 20 && ui.small_button("+").clicked() {
+                                        let next = f.levels.len() + 1;
+                                        f.levels.push(if f.kind == "categorical" {
+                                            format!("L{next}")
+                                        } else {
+                                            next.to_string()
+                                        });
+                                    }
+                                    if f.levels.len() > 2 && ui.small_button("−").clicked() {
+                                        f.levels.pop();
+                                    }
                                 }
                             }
                         });
-                        field(ui, &mut f.units, 65.0);
+                        field(ui, &mut f.units, 60.0);
                         ui.end_row();
                     }
                 });
         });
+        if role_changed {
+            self.terms.clear();
+            self.aliases.clear();
+            self.linear_constraints.clear();
+            self.disallowed.clear();
+            self.linear_enabled = false;
+            self.disallowed_enabled = false;
+            self.coefficients.clear();
+            self.profile_values.clear();
+            self.simulation_coefficients.clear();
+            if self.factors.iter().any(|f| f.kind != "continuous") {
+                self.center_points = 0;
+            }
+        }
     }
 }
 fn terms_ui(
@@ -717,13 +899,17 @@ fn terms_ui(
 ) -> bool {
     let mut changed = false;
     let k = factors.len();
+    let has_mixture = factors.iter().any(|f| f.kind == "mixture");
     let mut additions = vec![];
     ui.horizontal(|ui| {
         if ui.button(t("Main Effects", "主效应")).clicked() {
-            if !alias {
+            if !alias && !has_mixture {
                 additions.push(vec![0; k]);
             }
             for i in 0..k {
+                if factors[i].is_passive() {
+                    continue;
+                }
                 let mut term = vec![0; k];
                 term[i] = 1;
                 additions.push(term);
@@ -745,10 +931,13 @@ fn terms_ui(
             }
         });
         if ui.button("RSM").clicked() {
-            if !alias {
+            if !alias && !has_mixture {
                 additions.push(vec![0; k]);
             }
             for i in 0..k {
+                if factors[i].is_passive() {
+                    continue;
+                }
                 let mut term = vec![0; k];
                 term[i] = 1;
                 additions.push(term.clone());
@@ -757,6 +946,9 @@ fn terms_ui(
                     additions.push(term);
                 }
                 for j in i + 1..k {
+                    if factors[j].is_passive() {
+                        continue;
+                    }
                     let mut term = vec![0; k];
                     term[i] = 1;
                     term[j] = 1;
@@ -796,7 +988,7 @@ fn terms_ui(
         {
             let mut i = 0;
             terms.retain(|term| {
-                let keep = (!alias && term.iter().all(|&p| p == 0)) || !selected.contains(&i);
+                let keep = (!alias && !has_mixture && term.iter().all(|&p| p == 0)) || !selected.contains(&i);
                 i += 1;
                 keep
             });
@@ -853,10 +1045,9 @@ fn terms_ui(
 }
 fn valid_term(factors: &[Factor], term: &[u8]) -> bool {
     term.len() == factors.len()
-        && term
-            .iter()
-            .zip(factors)
-            .all(|(p, f)| *p <= 4 && (f.kind == "continuous" || *p <= 1))
+        && term.iter().zip(factors).all(|(p, f)| {
+            *p <= 4 && (!f.is_passive() || *p == 0) && (f.kind == "continuous" || *p <= 1)
+        })
 }
 fn cross_term(factors: &[Factor], terms: &[Vec<u8>], selected: &HashSet<usize>) -> Option<Vec<u8>> {
     if selected.len() < 2 {
