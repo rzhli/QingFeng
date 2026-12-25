@@ -332,5 +332,38 @@ withenv("XDG_CONFIG_HOME" => mktempdir()) do
         @test any(p -> p isa QFData.DesignRole && p.role == "Blocking", column(btable, "Block").properties)
         @test any(p -> p isa QFData.DesignRole && p.role == "Constant", column(btable, "Catalyst").properties)
         @test any(p -> p isa QFData.DesignRole && p.role == "Uncontrolled", column(btable, "Humidity").properties)
+
+        # 3. Supersaturated Bayesian D-optimal mixture design via "If Possible" estimability (3 runs for 7 factors)
+        lnp_factors = [
+            Dict("name" => "PEG", "kind" => "mixture", "low" => "0.02", "high" => "0.05"),
+            Dict("name" => "HL", "kind" => "mixture", "low" => "0.0", "high" => "0.6"),
+            Dict("name" => "IL", "kind" => "mixture", "low" => "0.0", "high" => "0.6"),
+            Dict("name" => "SL", "kind" => "mixture", "low" => "0.0", "high" => "0.6"),
+            Dict("name" => "LipidType", "kind" => "categorical", "levels" => ["H101", "H102"]),
+            continuous("NP_Ratio", 6, 14),
+            continuous("TFR", 1, 3),
+        ]
+        lnp_terms = [[Int(j == i) for j in 1:7] for i in 1:7]
+        lnp_est = fill("if_possible", 7)
+        ss_spec = custom_dispatch("custom_design_spec"; factors = lnp_factors, terms = lnp_terms, term_estimability = lnp_est)
+        @test ss_spec["ok"]
+        @test ss_spec["data"]["minimum_runs"] == 1
+        @test ss_spec["data"]["parameters"] == 7
+        for nruns in (3, 4)
+            ss_res = custom_dispatch("custom_design_preview"; factors = lnp_factors, terms = lnp_terms,
+                term_estimability = lnp_est, runs = nruns, starts = 3, seed = 42, criterion = "d")
+            @test ss_res["ok"]
+            sdata = ss_res["data"]
+            @test sdata["runs"] == nruns
+            @test length(sdata["rows"]) == nruns
+            for row in sdata["rows"]
+                @test sum(parse(Float64, row[j]) for j in 1:4) ≈ 1.0 atol = 1e-5
+                @test row[5] in ("H101", "H102")
+                @test 6.0 - 1e-6 <= parse(Float64, row[6]) <= 14.0 + 1e-6
+                @test 1.0 - 1e-6 <= parse(Float64, row[7]) <= 3.0 + 1e-6
+            end
+            @test custom_dispatch("custom_design_table"; preview_id = sdata["preview_id"], run_order = "keep_the_same")["ok"]
+            @test n_rows(QingFeng.SESSION[].table) == nruns
+        end
     end
 end

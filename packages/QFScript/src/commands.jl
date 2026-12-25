@@ -1534,6 +1534,7 @@ function _cmd_doe(env::ScriptEnv, raw)
     changes = Dict{Int,QFStats.DOEFactor}()
     rs = QFStats.DOEResponse[]
     terms = QFStats.ModelTerm[]
+    possible_terms = QFStats.ModelTerm[]
     alias = QFStats.ModelTerm[]
     opts = Dict{Symbol,Any}(:design => kind)
     for part in block.args
@@ -1551,6 +1552,8 @@ function _cmd_doe(env::ScriptEnv, raw)
             changes[_int(aa[1])] = QFStats.continuous_factor(_string(aa[4]), _number(aa[2]), _number(aa[3]))
         elseif h === :addterm
             push!(terms, _doe_term(part))
+        elseif h === :addpotentialterm
+            push!(possible_terms, _doe_term(part))
         elseif h === :addaliasterm
             push!(alias, _doe_term(part))
         elseif part === :maketable
@@ -1583,7 +1586,9 @@ function _cmd_doe(env::ScriptEnv, raw)
             v === normalize_name("Make D-Optimal Design") && (opts[:criterion] = :d)
             v === normalize_name("Make I-Optimal Design") && (opts[:criterion] = :i)
             v === normalize_name("Make Bayesian D-Optimal Design") && (opts[:criterion] = :bayesian_d)
-            (v === normalize_name("Make D-Optimal Design") || v === normalize_name("Make I-Optimal Design") || v === normalize_name("Make Bayesian D-Optimal Design")) ||
+            v === normalize_name("Make Bayesian I-Optimal Design") && (opts[:criterion] = :bayesian_i)
+            (v === normalize_name("Make D-Optimal Design") || v === normalize_name("Make I-Optimal Design") ||
+             v === normalize_name("Make Bayesian D-Optimal Design") || v === normalize_name("Make Bayesian I-Optimal Design")) ||
                 throw(_unsupported("DOE", part))
         elseif h === :showblockingoptions
             all(a -> a isa Real && a == 0, _cargs(part)) || throw(_unsupported("DOE", part))
@@ -1622,6 +1627,7 @@ function _cmd_doe(env::ScriptEnv, raw)
     isempty(fs) || (opts[:factors] = fs)
     isempty(rs) || (opts[:responses] = rs)
     isempty(terms) || (opts[:terms] = terms)
+    isempty(possible_terms) || (opts[:possible_terms] = possible_terms)
     isempty(alias) || (opts[:alias_terms] = alias)
     return (platform = :DOE, roles = RoleSpec(), kwargs = Dict{Symbol,Any}(:options => opts))
 end

@@ -151,6 +151,12 @@ impl CustomDesign {
         if restored.terms.is_empty() {
             restored.terms = restored.main_terms();
         }
+        let raw_est = strings(&definition["term_estimability"]);
+        restored.term_estimability = if raw_est.len() == restored.terms.len() {
+            raw_est
+        } else {
+            vec!["necessary".into(); restored.terms.len()]
+        };
         restored.runs = definition["runs"].as_u64().unwrap_or(4) as usize;
         restored.run_choice = text_value(&definition["run_choice"], "user");
         restored.criterion = text_value(&definition["criterion"], "d");
@@ -429,9 +435,16 @@ impl CustomDesign {
         let k = self.factors.len();
         let has_mixture = self.factors.iter().any(|f| f.kind == "mixture");
         if !self.terms.is_empty() {
+            if self.term_estimability.len() != self.terms.len() {
+                self.term_estimability.resize(self.terms.len(), "necessary".into());
+            }
             if has_mixture {
                 // Remove intercept if adding a mixture factor creates a Scheffe mixture model
-                self.terms.retain(|t| t.iter().any(|&p| p > 0));
+                let keep: Vec<bool> = self.terms.iter().map(|t| t.iter().any(|&p| p > 0)).collect();
+                let mut i = 0;
+                self.terms.retain(|_| { let ok = keep[i]; i += 1; ok });
+                let mut j = 0;
+                self.term_estimability.retain(|_| { let ok = keep[j]; j += 1; ok });
             }
             for term in &mut self.terms {
                 term.resize(k, 0);
@@ -443,6 +456,7 @@ impl CustomDesign {
                 let mut term = vec![0; k];
                 term[i] = 1;
                 self.terms.push(term);
+                self.term_estimability.push("necessary".into());
             }
         }
         for term in &mut self.aliases {
@@ -463,22 +477,44 @@ impl CustomDesign {
     }
     pub(super) fn remove_selected_factors(&mut self) {
         let selection = &self.factor_selection;
-        for terms in [&mut self.terms, &mut self.aliases] {
-            // Terms containing a removed factor are removed, never silently
-            // converted into a different effect.
-            terms.retain(|term| {
+        if self.term_estimability.len() != self.terms.len() {
+            self.term_estimability.resize(self.terms.len(), "necessary".into());
+        }
+        let keep_terms: Vec<bool> = self
+            .terms
+            .iter()
+            .map(|term| {
                 !selection
                     .iter()
                     .any(|i| term.get(*i).is_some_and(|p| *p > 0))
+            })
+            .collect();
+        let mut ti = 0;
+        self.terms.retain(|_| { let ok = keep_terms[ti]; ti += 1; ok });
+        let mut ei = 0;
+        self.term_estimability.retain(|_| { let ok = keep_terms[ei]; ei += 1; ok });
+        for term in self.terms.iter_mut() {
+            let mut i = 0;
+            term.retain(|_| {
+                let keep = !selection.contains(&i);
+                i += 1;
+                keep
             });
-            for term in terms.iter_mut() {
-                let mut i = 0;
-                term.retain(|_| {
-                    let keep = !selection.contains(&i);
-                    i += 1;
-                    keep
-                });
-            }
+        }
+        // Terms containing a removed factor are removed, never silently
+        // converted into a different effect.
+        self.aliases.retain(|term| {
+            !selection
+                .iter()
+                .any(|i| term.get(*i).is_some_and(|p| *p > 0))
+        });
+        for term in self.aliases.iter_mut() {
+            let mut i = 0;
+            term.retain(|_| {
+                let keep = !selection.contains(&i);
+                i += 1;
+                keep
+            });
         }
         let mut i = 0;
         self.factors.retain(|_| {

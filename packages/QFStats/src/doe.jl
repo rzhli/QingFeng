@@ -362,7 +362,7 @@ function _design_table(name::String, factors, responses, rows, patterns, script,
             props = ColumnProperty[DesignRole("Mixture"), Coding(f.low, f.high)]
             c = Column(f.name, Float64[Float64(v) for v in vals]; properties = props)
         elseif f.kind === :continuous
-            props = ColumnProperty[DesignRole("Continuous"), Coding(f.low, f.high)]
+            props = ColumnProperty[DesignRole("Continuous")]
             c = Column(f.name, Float64[Float64(v) for v in vals]; properties = props)
         elseif f.kind === :discrete_numeric
             props = ColumnProperty[DesignRole("Discrete Numeric")]
@@ -993,14 +993,33 @@ function _bayesian_logdet(X, prior)
     return 2sum(log, LinearAlgebra.diag(F.U))
 end
 
+function _bayesian_i_criterion!(Mbuf::Matrix{Float64}, Ibuf::Matrix{Float64},
+                                X::Matrix{Float64}, M::Matrix{Float64},
+                                prior::LinearAlgebra.Diagonal{Float64,Vector{Float64}})
+    LinearAlgebra.mul!(Mbuf, X', X)
+    d = prior.diag
+    @inbounds for i in eachindex(d)
+        Mbuf[i, i] += d[i]
+    end
+    F = LinearAlgebra.cholesky!(LinearAlgebra.Symmetric(Mbuf); check = false)
+    LinearAlgebra.issuccess(F) || return Inf
+    copyto!(Ibuf, M)
+    LinearAlgebra.ldiv!(F, Ibuf)
+    return LinearAlgebra.tr(Ibuf)
+end
+
 function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
                        starts::Integer = 10, seed = nothing, grid::Integer = 5,
                        possible_terms::AbstractVector{ModelTerm} = ModelTerm[],
+                       prior_precision::Float64 = 1.0,
                        fixed_rows::Vector{Vector{Float64}} = Vector{Float64}[],
                        candidate_rows = nothing, region_rows = nothing,
                        feasible = nothing, coordinate_candidates = nothing)
-    criterion in (:d, :i, :bayesian_d) || throw(ArgumentError("criterion must be :d, :i or :bayesian_d."))
-    isempty(terms) && throw(ArgumentError("The model needs at least one term."))
+    criterion in (:d, :i, :bayesian_d, :bayesian_i) ||
+        throw(ArgumentError("criterion must be :d, :i, :bayesian_d or :bayesian_i."))
+    is_bayes = criterion in (:bayesian_d, :bayesian_i)
+    (isempty(terms) && (!is_bayes || isempty(possible_terms))) &&
+        throw(ArgumentError("The model needs at least one term."))
     k = length(factors)
     mix_idx = [i for i in 1:k if factors[i].kind === :mixture]
     has_mixture = !isempty(mix_idx)
@@ -1010,7 +1029,7 @@ function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
         hi_sum = sum(factors[i].high for i in mix_idx)
         (lo_sum <= 1.0 + 1e-8 && hi_sum >= 1.0 - 1e-8) ||
             throw(ArgumentError("Mixture factor bounds are infeasible: sum(low) must be <= 1 and sum(high) must be >= 1."))
-    else
+    elseif !is_bayes
         any(_is_intercept, terms) || throw(ArgumentError("Include the intercept term (Add Term({1, 0}))."))
     end
     starts >= 1 || throw(ArgumentError("starts must be positive."))
@@ -1033,11 +1052,11 @@ function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
     facs = DOEFactor[f.kind === :blocking ?
                      DOEFactor(name = f.name, kind = :blocking, block_size = f.block_size,
                                levels = string.(1:cld(Int(runs), f.block_size))) : f for f in factors]
-    p = sum(length(_term_names(t, facs)) for t in terms)
-    search_terms = criterion === :bayesian_d ? vcat(terms, possible_terms) : terms
-    q = sum(length(_term_names(t, facs)) for t in search_terms) - p
-    prior = LinearAlgebra.Diagonal(vcat(zeros(p), ones(q)))
-    runs >= p || throw(ArgumentError("runs ($runs) must be at least the number of model parameters ($p)."))
+    p = sum(length(_term_names(t, facs)) for t in terms; init = 0)
+    search_terms = is_bayes ? vcat(terms, possible_terms) : terms
+    q = sum(length(_term_names(t, facs)) for t in search_terms; init = 0) - p
+    prior = LinearAlgebra.Diagonal(vcat(zeros(p), fill(Float64(prior_precision), q)))
+    runs >= p || throw(ArgumentError("runs ($runs) must be at least the number of necessary model parameters ($p)."))
     if candidate_rows !== nothing
         isempty(candidate_rows) && throw(ArgumentError("The constrained candidate region is empty."))
         all(row -> length(row) == k && all(isfinite, row), candidate_rows) ||
@@ -1052,21 +1071,22 @@ function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
         mix_pool = _mixture_simplex_points(lo_m, hi_m, 160; rng = rng)
         isempty(mix_pool) && throw(ArgumentError("The mixture simplex region is empty."))
     end
-    Mreg = zeros(p, p)
-    if criterion === :i
+    ncols_search = p + q
+    Mreg = zeros(ncols_search, ncols_search)
+    if criterion === :i || criterion === :bayesian_i
         reg = region_rows === nothing ? _region_rows(facs; grid = grid, rng = rng) : region_rows
-        Xr, _ = model_matrix(reg, facs, terms)
+        Xr, _ = model_matrix(reg, facs, search_terms)
         Mreg = Xr' * Xr ./ size(Xr, 1)
     end
-    ncols_search = p + q
     Mbuf = Matrix{Float64}(undef, ncols_search, ncols_search)
-    Ibuf = Matrix{Float64}(undef, p, p)
-    Mmain = Matrix{Float64}(undef, p, p)
+    Ibuf = Matrix{Float64}(undef, ncols_search, ncols_search)
+    Mmain = Matrix{Float64}(undef, max(p, 1), max(p, 1))
     rowbuf = Vector{Float64}(undef, ncols_search)
     buf1 = Vector{Float64}(undef, max(ncols_search, 8))
     buf2 = Vector{Float64}(undef, max(ncols_search, 8))
     score(X) = criterion === :bayesian_d ?
         _bayesian_logdet!(Mbuf, X, prior) :
+        criterion === :bayesian_i ? -_bayesian_i_criterion!(Mbuf, Ibuf, X, Mreg, prior) :
         criterion === :d ? _xtx_logdet!(Mbuf, X) : -_i_criterion!(Mbuf, Ibuf, X, Mreg)
     # Prepare bounded pool of candidate rows for fast mixture/constrained row exchange
     cand_pool = if has_mixture && candidate_rows !== nothing
@@ -1185,7 +1205,7 @@ function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
         # it estimates the expanded model. Use a ridge objective only to find
         # a full-rank starting design, then optimize the unregularized criterion.
         main_X = @view X[:, 1:p]
-        if LinearAlgebra.rank(main_X) < p
+        if p > 0 && LinearAlgebra.rank(main_X) < p
             function ridge_score()
                 LinearAlgebra.mul!(Mmain, main_X', main_X)
                 @inbounds for d in 1:p
@@ -1292,13 +1312,18 @@ and later evaluations; it must represent the intended region's measure.
 """
 function custom_design(factors::AbstractVector{DOEFactor}, terms::AbstractVector{ModelTerm}; runs::Integer,
                        responses = DOEResponse[], criterion::Symbol = :d, starts::Integer = 10, seed = nothing,
-                       alias_terms::AbstractVector{ModelTerm} = ModelTerm[], run_order::Symbol = :keep_the_same,
+                       alias_terms::AbstractVector{ModelTerm} = ModelTerm[],
+                       possible_terms::AbstractVector{ModelTerm} = ModelTerm[],
+                       prior_precision::Float64 = 1.0,
+                       run_order::Symbol = :keep_the_same,
                        grid::Integer = 5, name::String = "Custom Design",
                        fixed_rows::Vector{Vector{Float64}} = Vector{Float64}[],
                        candidate_rows = nothing, region_rows = nothing,
                        feasible = nothing, coordinate_candidates = nothing)
-    facs, rows = _optimal_rows(factors, terms; runs, criterion, starts, seed, grid,
-        possible_terms = criterion === :bayesian_d ? alias_terms : ModelTerm[],
+    eff_possible = isempty(possible_terms) && criterion === :bayesian_d ? alias_terms : possible_terms
+    eff_criterion = !isempty(possible_terms) ? (criterion === :i ? :bayesian_i : :bayesian_d) : criterion
+    facs, rows = _optimal_rows(factors, terms; runs, criterion = eff_criterion, starts, seed, grid,
+        possible_terms = eff_possible, prior_precision = prior_precision,
         fixed_rows, candidate_rows, region_rows, feasible, coordinate_candidates)
     patterns = [_pattern(facs, r) for r in rows]
     rows, patterns = _run_order!(rows, patterns, run_order, seed)
@@ -1306,17 +1331,27 @@ function custom_design(factors::AbstractVector{DOEFactor}, terms::AbstractVector
     seed === nothing || push!(directives, "Set Random Seed($seed)")
     push!(directives, "Number of Starts($starts)")
     append!(directives, [_term_script(t) for t in terms])
+    for t in possible_terms
+        push!(directives, "Add Potential Term(" * join(["{$f, $p}" for (f, p) in zip(t.factors, t.powers)], ", ") * ")")
+    end
     append!(directives, ["Add Alias Term(" * join(["{$f, $p}" for (f, p) in zip(t.factors, t.powers)], ", ") * ")" for t in alias_terms])
+    crit_label = eff_criterion === :bayesian_d ? "Bayesian D" :
+                 eff_criterion === :bayesian_i ? "Bayesian I" :
+                 eff_criterion === :d ? "D" : "I"
     push!(directives, "Set Sample Size($runs)",
-          "Optimality Criterion(Make $(criterion === :bayesian_d ? "Bayesian D" : criterion === :d ? "D" : "I")-Optimal Design)", "Make Design",
+          "Optimality Criterion(Make $(crit_label)-Optimal Design)", "Make Design",
           "Set Run Order($(_order_name(run_order)))", "Make Table")
     script = _doe_script("Custom Design", responses, factors, directives)
-    ms = model_script(facs, terms, responses)
+    all_model_terms = vcat(collect(terms), collect(possible_terms))
+    ms = model_script(facs, all_model_terms, responses)
     dt = _design_table(name, facs, responses, rows, patterns, script, ms)
-    ev = evaluate_design(rows, facs, terms; alias_terms = alias_terms, grid = grid, region_rows)
-    info = Dict{Symbol,Any}(:runs => Int(runs), :criterion => criterion, :starts => Int(starts),
+    ev = evaluate_design(rows, facs, terms; alias_terms = alias_terms, possible_terms = possible_terms,
+                         prior_precision = prior_precision, grid = grid, region_rows)
+    info = Dict{Symbol,Any}(:runs => Int(runs), :criterion => eff_criterion, :starts => Int(starts),
                             :d_efficiency => ev.d_efficiency, :a_efficiency => ev.a_efficiency,
-                            :g_efficiency => ev.g_efficiency, :average_variance => ev.average_variance)
+                            :g_efficiency => ev.g_efficiency, :average_variance => ev.average_variance,
+                            :possible_terms => collect(possible_terms),
+                            :prior_precision => prior_precision)
     region_rows === nothing || (info[:region_rows] = deepcopy(region_rows))
     return DesignResult(kind = :custom, label = "Custom Design", factors = facs, responses = collect(responses),
                         terms = collect(terms), rows = rows, patterns = patterns, table = dt, script = script,
@@ -1359,16 +1394,28 @@ Base.@kwdef struct DesignEvaluation
 end
 
 function evaluate_design(rows::Vector{Vector{Float64}}, factors, terms::AbstractVector{ModelTerm};
-                         alias_terms::AbstractVector{ModelTerm} = ModelTerm[], coefficient::Real = 1,
+                         alias_terms::AbstractVector{ModelTerm} = ModelTerm[],
+                         possible_terms::AbstractVector{ModelTerm} = ModelTerm[],
+                         prior_precision::Float64 = 1.0,
+                         coefficient::Real = 1,
                          rmse::Real = 1, alpha::Real = 0.05, grid::Integer = 5, region_rows = nothing,
                          g_region_rows = nothing, coefficients = nothing)
-    X, names = model_matrix(rows, factors, terms)
+    all_terms = vcat(collect(terms), collect(possible_terms))
+    X_req, names_req = model_matrix(rows, factors, terms)
+    p_req = size(X_req, 2)
+    X, names = isempty(possible_terms) ? (X_req, names_req) : model_matrix(rows, factors, all_terms)
     n, p = size(X)
+    q = p - p_req
     anticipated = coefficients === nothing ? fill(Float64(coefficient), p) : coefficients
     anticipated isa AbstractVector && length(anticipated) == p || throw(ArgumentError("Supply one anticipated coefficient per model parameter."))
     all(v -> v isa Real && !(v isa Bool) && isfinite(v), anticipated) || throw(ArgumentError("Anticipated coefficients must be finite numbers."))
-    n >= p || throw(ArgumentError("The design has $n runs for $p parameters."))
+    n >= p_req || throw(ArgumentError("The design has $n runs for $p_req necessary parameters."))
     XtX = X' * X
+    if q > 0
+        for j in (p_req + 1):p
+            XtX[j, j] += prior_precision
+        end
+    end
     F = LinearAlgebra.cholesky(LinearAlgebra.Symmetric(XtX); check = false)
     LinearAlgebra.issuccess(F) || throw(ArgumentError("The design is singular for this model."))
     V = LinearAlgebra.inv(F)
@@ -1377,12 +1424,12 @@ function evaluate_design(rows::Vector{Vector{Float64}}, factors, terms::Abstract
     a_eff = 100 * p / (n * LinearAlgebra.tr(V))
     reg = region_rows === nothing ? _region_rows(factors; grid = grid) : region_rows
     isempty(reg) && throw(ArgumentError("The evaluation region must contain at least one feasible point."))
-    Xr, _ = model_matrix(reg, factors, terms)
+    Xr, _ = model_matrix(reg, factors, all_terms)
     pv = Float64[x' * V * x for x in eachrow(Xr)]
     gp = if g_region_rows === nothing
         maximum(pv)
     else
-        Xg, _ = model_matrix(g_region_rows, factors, terms)
+        Xg, _ = model_matrix(g_region_rows, factors, all_terms)
         maximum(x' * V * x for x in eachrow(Xg))
     end
     g_eff = 100 * sqrt(p / n) / sqrt(gp)
@@ -1393,15 +1440,15 @@ function evaluate_design(rows::Vector{Vector{Float64}}, factors, terms::Abstract
     rse = Float64[]
     fici = Float64[]
     for j in 1:p
-        se = sqrt(V[j, j])
+        se = sqrt(max(V[j, j], 0.0))
         push!(rse, se)
         push!(fici, sqrt(n) * se - 1)
-        if ν >= 1
+        if ν >= 1 && se > 0
             δ = anticipated[j] / (rmse * se)
             nt = Distributions.NoncentralT(ν, δ)
             push!(power, Distributions.ccdf(nt, tcrit) + Distributions.cdf(nt, -tcrit))
         else
-            push!(power, NaN)                      # saturated design: no residual degrees of freedom
+            push!(power, NaN)                      # saturated/supersaturated design: no residual degrees of freedom
         end
     end
     Z = zeros(n, 0); anames = String[]
@@ -1426,9 +1473,12 @@ function evaluate_design(rows::Vector{Vector{Float64}}, factors, terms::Abstract
                             alias_matrix = A)
 end
 
-evaluate_design(d::DesignResult; terms = d.terms, region_rows = get(d.info, :region_rows, nothing),
+evaluate_design(d::DesignResult; terms = d.terms,
+                possible_terms = get(d.info, :possible_terms, ModelTerm[]),
+                prior_precision = get(d.info, :prior_precision, 1.0),
+                region_rows = get(d.info, :region_rows, nothing),
                 g_region_rows = get(d.info, :g_region_rows, nothing), kw...) =
-    evaluate_design(d.rows, d.factors, terms; region_rows, g_region_rows, kw...)
+    evaluate_design(d.rows, d.factors, terms; possible_terms, prior_precision, region_rows, g_region_rows, kw...)
 
 # ============================================================================
 # Pass 2: Definitive Screening, Mixture, Space Filling

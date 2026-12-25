@@ -127,6 +127,7 @@ pub struct CustomDesign {
     factor_count: usize,
     response_count: Option<usize>,
     terms: Vec<Vec<u8>>,
+    term_estimability: Vec<String>,
     aliases: Vec<Vec<u8>>,
     term_selection: HashSet<usize>,
     alias_selection: HashSet<usize>,
@@ -175,6 +176,7 @@ impl Default for CustomDesign {
             factor_count: 1,
             response_count: None,
             terms: vec![],
+            term_estimability: vec![],
             aliases: vec![],
             term_selection: HashSet::new(),
             alias_selection: HashSet::new(),
@@ -313,6 +315,11 @@ impl CustomDesign {
             "run_choice":self.run_choice,"center_points":self.center_points,"replicates":self.replicates,
             "linear_constraints":if self.linear_enabled {self.linear_constraints.iter().map(LinearConstraint::value).collect::<Vec<_>>()} else {vec![]},
             "disallowed_combinations":if self.disallowed_enabled {self.disallowed.iter().map(|row|native!({"levels":row.iter().map(|v|if v.trim().is_empty(){Value::Null}else{Value::String(v.clone())}).collect::<Vec<_>>()})).collect::<Vec<_>>()}else{vec![]}});
+        if self.term_estimability.len() == self.terms.len()
+            && self.term_estimability.iter().any(|e| e == "if_possible")
+        {
+            request["term_estimability"] = native!(self.term_estimability);
+        }
         if !self.coefficients.is_empty() {
             request["coefficients"] = native!(self.coefficients);
         }
@@ -512,7 +519,12 @@ impl CustomDesign {
                     egui::Frame::group(ui.style()).show(ui,|ui| {
                         ui.label(t("Specify factors using Add Factor. Edit names, limits and levels in the table.","通过“添加因子”指定因子，在表中编辑名称、范围和水平。"));
                         if ui.add_enabled(!self.factors.is_empty(),egui::Button::new(t("Continue","继续"))).clicked() {
-                            if self.terms.is_empty() {self.terms=self.main_terms();}
+                            if self.terms.is_empty() {
+                                self.terms = self.main_terms();
+                                self.term_estimability = vec!["necessary".into(); self.terms.len()];
+                            } else if self.term_estimability.len() != self.terms.len() {
+                                self.term_estimability.resize(self.terms.len(), "necessary".into());
+                            }
                             self.preview=None;
                             self.term_selection.clear(); self.alias_selection.clear();
                             action=Some(self.request("custom_design_spec"));
@@ -524,10 +536,10 @@ impl CustomDesign {
                     });
                     let mut model_changed=false;
                     section(ui,"model",t("Model","模型"),true,|ui| {
-                        ui.add_enabled_ui(self.stage==1,|ui|model_changed|=terms_ui(ui,&self.factors,&mut self.terms,&mut self.term_selection,false));
+                        ui.add_enabled_ui(self.stage==1,|ui|model_changed|=terms_ui(ui,&self.factors,&mut self.terms,Some(&mut self.term_estimability),&mut self.term_selection,false));
                     });
                     section(ui,"aliases",t("Alias Terms","别名项"),false,|ui| {
-                        ui.add_enabled_ui(self.stage==1,|ui|model_changed|=terms_ui(ui,&self.factors,&mut self.aliases,&mut self.alias_selection,true));
+                        ui.add_enabled_ui(self.stage==1,|ui|model_changed|=terms_ui(ui,&self.factors,&mut self.aliases,None,&mut self.alias_selection,true));
                     });
                     if model_changed {
                         self.coefficients.clear(); self.profile_values.clear(); self.simulation_coefficients.clear();
@@ -876,6 +888,7 @@ impl CustomDesign {
         });
         if role_changed {
             self.terms.clear();
+            self.term_estimability.clear();
             self.aliases.clear();
             self.linear_constraints.clear();
             self.disallowed.clear();
@@ -890,13 +903,26 @@ impl CustomDesign {
         }
     }
 }
+fn estimability_label(key: &str) -> &'static str {
+    if key == "if_possible" {
+        t("If Possible", "如果可能")
+    } else {
+        t("Necessary", "必需")
+    }
+}
 fn terms_ui(
     ui: &mut Ui,
     factors: &[Factor],
     terms: &mut Vec<Vec<u8>>,
+    mut estimability: Option<&mut Vec<String>>,
     selected: &mut HashSet<usize>,
     alias: bool,
 ) -> bool {
+    if let Some(est) = estimability.as_deref_mut() {
+        if est.len() != terms.len() {
+            est.resize(terms.len(), "necessary".into());
+        }
+    }
     let mut changed = false;
     let k = factors.len();
     let has_mixture = factors.iter().any(|f| f.kind == "mixture");
@@ -986,12 +1012,24 @@ fn terms_ui(
             )
             .clicked()
         {
-            let mut i = 0;
-            terms.retain(|term| {
-                let keep = (!alias && !has_mixture && term.iter().all(|&p| p == 0)) || !selected.contains(&i);
-                i += 1;
+            let mut keep_flags = Vec::with_capacity(terms.len());
+            for (i, term) in terms.iter().enumerate() {
+                keep_flags.push((!alias && !has_mixture && term.iter().all(|&p| p == 0)) || !selected.contains(&i));
+            }
+            let mut idx = 0;
+            terms.retain(|_| {
+                let keep = keep_flags[idx];
+                idx += 1;
                 keep
             });
+            if let Some(est) = estimability.as_deref_mut() {
+                let mut eidx = 0;
+                est.retain(|_| {
+                    let keep = keep_flags[eidx];
+                    eidx += 1;
+                    keep
+                });
+            }
             selected.clear();
             changed = true;
         }
@@ -999,6 +1037,9 @@ fn terms_ui(
     for term in additions {
         if valid_term(factors, &term) && terms.len() < 100 && !terms.contains(&term) {
             terms.push(term);
+            if let Some(est) = estimability.as_deref_mut() {
+                est.push("necessary".into());
+            }
             changed = true;
         }
     }
@@ -1013,7 +1054,8 @@ fn terms_ui(
                 }
                 ui.end_row();
                 for (i, term) in terms.iter().enumerate() {
-                    let label = if term.iter().all(|&p| p == 0) {
+                    let is_intercept = term.iter().all(|&p| p == 0);
+                    let label = if is_intercept {
                         t("Intercept", "截距").into()
                     } else {
                         term.iter()
@@ -1035,7 +1077,37 @@ fn terms_ui(
                         }
                     }
                     if !alias {
-                        ui.label(t("Necessary", "必需"));
+                        if let Some(est) = estimability.as_deref_mut() {
+                            if is_intercept {
+                                ui.label(estimability_label("necessary"));
+                            } else {
+                                let current = est.get(i).map(String::as_str).unwrap_or("necessary");
+                                let mut next = current.to_owned();
+                                egui::ComboBox::from_id_salt(("term_estimability", i))
+                                    .width(115.0)
+                                    .selected_text(estimability_label(current))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut next,
+                                            "necessary".into(),
+                                            estimability_label("necessary"),
+                                        );
+                                        ui.selectable_value(
+                                            &mut next,
+                                            "if_possible".into(),
+                                            estimability_label("if_possible"),
+                                        );
+                                    });
+                                if next != current {
+                                    if let Some(slot) = est.get_mut(i) {
+                                        *slot = next;
+                                    }
+                                    changed = true;
+                                }
+                            }
+                        } else {
+                            ui.label(t("Necessary", "必需"));
+                        }
                     }
                     ui.end_row();
                 }

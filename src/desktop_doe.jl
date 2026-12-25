@@ -135,24 +135,44 @@ function _desktop_design_spec(request)
     defaults = has_mixture ?
         [[Int(j == i) for j in 1:k] for i in active_idx] :
         vcat([zeros(Int, k)], [[Int(j == i) for j in 1:k] for i in active_idx])
-    terms = terms_from("terms", defaults)
-    isempty(terms) && throw(ArgumentError("Include at least one term in the model."))
-    has_intercept = any(t -> all(==(0), t.powers), terms)
+    all_terms = terms_from("terms", defaults)
+    isempty(all_terms) && throw(ArgumentError("Include at least one term in the model."))
+    has_intercept = any(t -> all(==(0), t.powers), all_terms)
     if !has_mixture
         has_intercept || throw(ArgumentError("The model requires an intercept."))
     elseif has_intercept
         # Check if all mixture main effects are also present (collinear with intercept)
-        all_mix_main = all(m -> any(t -> t.factors == [m] && t.powers == [1], terms), mix_idx)
+        all_mix_main = all(m -> any(t -> t.factors == [m] && t.powers == [1], all_terms), mix_idx)
         all_mix_main && throw(ArgumentError("A mixture model with all mixture main effects cannot also include an intercept; remove the intercept term."))
     end
+    raw_est = get(request, "term_estimability", nothing)
+    terms = QFStats.ModelTerm[]
+    possible_terms = QFStats.ModelTerm[]
+    if raw_est === nothing
+        append!(terms, all_terms)
+    else
+        raw_est isa AbstractVector && length(raw_est) == length(all_terms) ||
+            throw(ArgumentError("term_estimability must have one entry per model term."))
+        for (t, est) in zip(all_terms, raw_est)
+            e = lowercase(strip(string(est)))
+            if e == "if_possible"
+                push!(possible_terms, t)
+            elseif e == "necessary" || isempty(e)
+                push!(terms, t)
+            else
+                throw(ArgumentError("Unsupported term estimability '$est' (expected 'necessary' or 'if_possible')."))
+            end
+        end
+    end
     aliases = terms_from("alias_terms", Any[])
-    # Determine minimum runs and recommended runs accounting for blocking factors
+    # Determine minimum runs (from necessary terms) and recommended runs (from full model)
     min_runs = 1
     while min_runs <= 2000 && min_runs < _count_parameters(factors, terms, min_runs)
         min_runs += 1
     end
     min_runs <= 2000 || throw(ArgumentError("Model requires more than 2000 runs."))
-    rec_runs = max(min_runs + 2, 2 * max(1, length(active_idx)) + 2)
+    total_params_est = _count_parameters(factors, all_terms, max(min_runs, 1))
+    rec_runs = max(total_params_est + 2, 2 * max(1, length(active_idx)) + 2)
     block_factors = [f for f in factors if f.kind === :blocking]
     if length(block_factors) == 1 && block_factors[1].block_size > 1
         bs = block_factors[1].block_size
@@ -161,9 +181,9 @@ function _desktop_design_spec(request)
     while rec_runs <= 2000 && rec_runs < _count_parameters(factors, terms, rec_runs)
         rec_runs += 1
     end
-    parameters = _count_parameters(factors, terms, min_runs)
+    parameters = _count_parameters(factors, all_terms, min_runs)
     parameters <= 100 || throw(ArgumentError("This desktop builder currently supports at most 100 model parameters."))
-    return (; factors, responses, terms, aliases, parameters, min_runs, rec_runs, has_mixture, mix_idx)
+    return (; factors, responses, terms, possible_terms, all_terms, aliases, parameters, min_runs, rec_runs, has_mixture, mix_idx)
 end
 
 # Constraints are expressed in natural factor units; only the model matrix is
@@ -409,7 +429,8 @@ function _desktop_design_simulate!(table, rows, saved, request)
     simulate || return Dict{String,Any}("simulate_responses" => false)
     res = saved.result
     isempty(res.responses) && throw(ArgumentError("Add at least one response before simulating responses."))
-    X, labels = QFStats.model_matrix(rows, res.factors, res.terms)
+    sim_terms = vcat(res.terms, get(res.info, :possible_terms, QFStats.ModelTerm[]))
+    X, labels = QFStats.model_matrix(rows, res.factors, sim_terms)
     raw = get(request, "simulation_coefficients", nothing)
     raw isa AbstractVector && length(raw) == length(labels) || throw(ArgumentError("Simulation needs $(length(labels)) coefficients, in the displayed model-parameter order."))
     coefficients = [_doe_number(Dict("simulation coefficient" => v), "simulation coefficient") for v in raw]
@@ -469,9 +490,11 @@ function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idr
         end
         for f in res.factors
             f.kind == :discrete_numeric && set_modeling_type!(table, f.name, :Nominal)
+            f.kind == :continuous && set_property!(table, f.name, Coding(f.low, f.high))
         end
         if save_x
-            X, labels = QFStats.model_matrix(rows, res.factors, res.terms)
+            x_terms = vcat(res.terms, get(res.info, :possible_terms, QFStats.ModelTerm[]))
+            X, labels = QFStats.model_matrix(rows, res.factors, x_terms)
             for j in eachindex(labels)
                 base = "X Matrix: " * labels[j]; name = base; suffix = 2
                 while has_column(table, name)
@@ -525,8 +548,9 @@ function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idr
     starts = _desktop_integer(request, "starts"; default = 10, min = 1, max = 50)
     seed = _desktop_integer(request, "seed"; default = 12345)
     criterion = Symbol(_desktop_string(request, "criterion"; default = "d"))
-    actual_params = _count_parameters(spec.factors, spec.terms, runs + center_points)
-    runs + center_points >= actual_params || throw(ArgumentError("runs ($(runs + center_points)) must be at least the number of model parameters ($actual_params)."))
+    actual_req_params = _count_parameters(spec.factors, spec.terms, runs + center_points)
+    actual_params = _count_parameters(spec.factors, spec.all_terms, runs + center_points)
+    runs + center_points >= actual_req_params || throw(ArgumentError("runs ($(runs + center_points)) must be at least the number of necessary model parameters ($actual_req_params)."))
     coefficient = _doe_number(request, "coefficient"; default = 1)
     rawcoefficients = get(request, "coefficients", nothing)
     coefficients = if rawcoefficients === nothing
@@ -545,7 +569,8 @@ function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idr
     else
         region = _desktop_constrained_region(spec.factors, constraints)
         base = QFStats.custom_design(spec.factors, spec.terms; runs = runs + center_points, responses = spec.responses,
-            criterion, starts, seed, alias_terms = spec.aliases, run_order = :keep_the_same,
+            criterion, starts, seed, alias_terms = spec.aliases, possible_terms = spec.possible_terms,
+            run_order = :keep_the_same,
             fixed_rows = [zeros(length(spec.factors)) for _ in 1:center_points],
             candidate_rows = region === nothing ? nothing : region.candidates,
             region_rows = region === nothing ? nothing : region.rows,
@@ -553,7 +578,8 @@ function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idr
             coordinate_candidates = constraints.active ? constraints.coordinate_candidates : nothing)
         _desktop_design_extend(base, runs, center_points, replicates, region)
     end
-    X, _ = QFStats.model_matrix(res.rows, res.factors, res.terms)
+    eval_terms = vcat(res.terms, get(res.info, :possible_terms, QFStats.ModelTerm[]))
+    X, _ = QFStats.model_matrix(res.rows, res.factors, eval_terms)
     if expected_supplied
         raw_expected isa AbstractVector && length(raw_expected) == length(res.rows) ||
             throw(ArgumentError("Supply one expected response per design run ($(length(res.rows)) values)."))
@@ -612,10 +638,21 @@ function _desktop_design_variance(res; feasible = nothing, profile_values = noth
     factors = res.factors; k = length(factors)
     mix_idx = findall(f -> f.kind === :mixture, factors)
     has_mixture = !isempty(mix_idx)
-    X, _ = QFStats.model_matrix(res.rows, factors, res.terms)
-    V = QFStats.LinearAlgebra.inv(QFStats.LinearAlgebra.Symmetric(X'X))
+    possible_terms = get(res.info, :possible_terms, QFStats.ModelTerm[])
+    prior_precision = Float64(get(res.info, :prior_precision, 1.0))
+    all_terms = vcat(res.terms, possible_terms)
+    X_req, _ = QFStats.model_matrix(res.rows, factors, res.terms)
+    p_req = size(X_req, 2)
+    X, _ = isempty(possible_terms) ? (X_req, String[]) : QFStats.model_matrix(res.rows, factors, all_terms)
+    XtX = X' * X
+    if !isempty(possible_terms)
+        for j in (p_req + 1):size(XtX, 1)
+            XtX[j, j] += prior_precision
+        end
+    end
+    V = QFStats.LinearAlgebra.inv(QFStats.LinearAlgebra.Symmetric(XtX))
     variance(row) = begin
-        x = reduce(vcat, (QFStats._term_value(term, factors, row) for term in res.terms))
+        x = reduce(vcat, (QFStats._term_value(term, factors, row) for term in all_terms))
         QFStats.LinearAlgebra.dot(x, V * x)
     end
     region = get(res.info, :region_rows, nothing)
@@ -711,7 +748,7 @@ function _desktop_design_variance(res; feasible = nothing, profile_values = noth
     end
     quantiles = sort!(variance.(region))
     keep = unique(round.(Int, range(1, length(quantiles); length = 101)))
-    average = if feasible !== nothing || has_mixture
+    average = if feasible !== nothing || has_mixture || !isempty(possible_terms)
         sum(quantiles) / length(quantiles)
     else
         bases = Vector{Int}[]
