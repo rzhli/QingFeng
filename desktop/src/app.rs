@@ -3855,7 +3855,7 @@ impl Workbench {
                     .as_str()
                     .is_some_and(|g| !g.is_empty())
             });
-        let group_band = if show_header_groups { 19.0 } else { 0.0 };
+        let group_band = if show_header_groups { row_height - 4.0 } else { 0.0 };
         let title_height = row_height + 5.0 + group_band;
         let header_height = title_height + crate::table_statistics::extra_height(ui,self.show_graphs,self.show_stats);
         let body_height = (ui.available_height() - header_height).max(1.0);
@@ -3921,7 +3921,8 @@ impl Workbench {
                         }
                     }
                 }
-                let mut header_clip = ui.clip_rect();
+                let header_painter = ui.painter().clone();
+                let group_font = egui::TextStyle::Body.resolve(ui.style());
                 let mut table = TableBuilder::new(ui)
                     .id_salt(table_salt)
                     .striped(false).resizable(true).auto_shrink([false,false])
@@ -3946,7 +3947,7 @@ impl Workbench {
                         table = table.scroll_to_row(index, None);
                     }
                 }
-                let mut group_cells: Vec<(Option<String>, egui::Rect)> = Vec::new();
+                let mut group_spans: Vec<(String, egui::Rect)> = Vec::new();
                 table.header(header_height, |mut header| {
                     header.col(|ui| {crate::column_menu::cell_ui(ui,viewport_left,true,frozen_right,|ui| {
                         paint_grid_cell(ui,true,false);
@@ -3984,16 +3985,19 @@ impl Workbench {
                                 egui::pos2(full.left(), full.top() + group_band),
                                 egui::pos2(full.right(), full.top() + title_height),
                             );
-                            if show_header_groups && display_index >= frozen_count {
-                                let g = self.snapshot.column_options["attributes"][col.name.as_str()]["group"]
-                                    .as_str()
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_owned);
-                                group_cells.push((
-                                    g,
-                                    egui::Rect::from_min_size(full.min, egui::vec2(full.width(), group_band)),
-                                ));
-                                header_clip = ui.clip_rect();
+                            if show_header_groups && let Some(name) = self.snapshot.column_options["attributes"][col.name.as_str()]["group"]
+                                .as_str().filter(|name| !name.is_empty())
+                            {
+                                let cell = egui::Rect::from_min_max(full.min, rect.right_top())
+                                    .intersect(ui.clip_rect()).intersect(header_painter.clip_rect());
+                                if cell.is_positive() {
+                                    match group_spans.last_mut() {
+                                        Some((previous, span)) if previous.as_str() == name && (span.right() - cell.left()).abs() < 0.5 => {
+                                            span.max.x = cell.right();
+                                        }
+                                        _ => group_spans.push((name.to_owned(), cell)),
+                                    }
+                                }
                             }
                             if self.show_stats || self.show_graphs {
                                 let data = if self.header_summary.data_query == self.summary_query() && self.header_summary.error.is_empty() {
@@ -4135,47 +4139,19 @@ impl Workbench {
                             }
                         });});
                     }
+                    let border = egui::Stroke::new(1.0, Color32::from_gray(190));
+                    for (name, span) in group_spans {
+                        let painter = header_painter.with_clip_rect(span);
+                        painter.rect_filled(span, 0.0, Color32::from_gray(245));
+                        painter.hline(span.x_range(), span.bottom() - 0.5, border);
+                        painter.vline(span.right() - 0.5, span.y_range(), border);
+                        if span.width() > 20.0 {
+                            painter.text(span.center(), egui::Align2::CENTER_CENTER, name, group_font.clone(), Color32::from_gray(35));
+                        }
+                    }
                     header.col(|ui| {
                         let mut clip=ui.clip_rect();clip.min.x=clip.min.x.max(frozen_right);ui.set_clip_rect(clip);
                         paint_grid_cell(ui,true,true);
-                        if show_header_groups && !group_cells.is_empty() {
-                            let mut span_clip = header_clip;
-                            span_clip.min.x = span_clip.min.x.max(frozen_right);
-                            let painter = ui.painter().with_clip_rect(span_clip);
-                            let border = egui::Stroke::new(1.0_f32, Color32::from_gray(190));
-                            let mut idx = 0;
-                            while idx < group_cells.len() {
-                                let (ref gname, first_rect) = group_cells[idx];
-                                let mut end = idx + 1;
-                                while end < group_cells.len() && &group_cells[end].0 == gname {
-                                    end += 1;
-                                }
-                                if let Some(name) = gname {
-                                    let last_rect = group_cells[end - 1].1;
-                                    let span = egui::Rect::from_min_max(
-                                        first_rect.min,
-                                        egui::pos2(last_rect.right(), first_rect.bottom()),
-                                    );
-                                    painter.rect_filled(span, 0.0, Color32::from_gray(244));
-                                    painter.line_segment([span.left_bottom(), span.right_bottom()], border);
-                                    painter.line_segment([span.right_top(), span.right_bottom()], border);
-                                    painter.line_segment([span.left_top(), span.left_bottom()], border);
-                                    // Center the group label within the visible intersection of the span.
-                                    let vis = span.intersect(span_clip);
-                                    if vis.width() > 20.0 {
-                                        let font = egui::FontId::proportional(
-                                            (egui::TextStyle::Small.resolve(ui.style()).size + 0.5).clamp(11.0, 13.0),
-                                        );
-                                        let galley = painter.layout_no_wrap(name.clone(), font, Color32::from_gray(35));
-                                        let tx = (vis.center().x - galley.size().x * 0.5)
-                                            .clamp(span.left() + 6.0, (span.right() - galley.size().x - 6.0).max(span.left() + 6.0));
-                                        let ty = span.center().y - galley.size().y * 0.5;
-                                        painter.galley(egui::pos2(tx, ty), galley, Color32::from_gray(35));
-                                    }
-                                }
-                                idx = end;
-                            }
-                        }
                         if self.show_stats && self.show_graphs {
                             let full=ui.max_rect();
                             crate::table_statistics::divider(ui,full,full.top()+title_height+crate::table_statistics::graph_height(ui));

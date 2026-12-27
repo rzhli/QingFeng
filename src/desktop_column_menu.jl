@@ -381,12 +381,12 @@ function _desktop_column_menu(request)
         end
     elseif action == "group"
         group=_desktop_string(request,"name")
-        get!(groups,group,Dict{String,Any}("collapsed"=>false))
-        for name in names; attr(name)["group"]=group; end
+        QFData._add_column_group!(staged.metadata, group, names)
     elseif action == "ungroup"
         for name in names; pop!(attr(name),"group",nothing); end
         used=Set(get(a,"group","") for a in Base.values(attrs))
         for group in collect(keys(groups)); group in used || delete!(groups,group); end
+        filter!(name -> name in used, get(staged.metadata, "desktop_column_group_order", String[]))
     elseif action in ("expand_groups","collapse_groups")
         for group in Base.values(groups); group["collapsed"]=action=="collapse_groups"; end
     elseif action == "clear_colors"

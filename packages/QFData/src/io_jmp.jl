@@ -405,21 +405,8 @@ end
 
 function _jmp_apply_groups!(metadata::Dict{String,Any}, bytes, properties,
                             cols::Vector{Column}, scripts::Vector{TableScript})
-    col_groups = _jmp_groups(bytes, properties, 17, String[c.name for c in cols])
-    if !isempty(col_groups)
-        attrs = get!(metadata, "desktop_columns", Dict{String,Any}())
-        groups = get!(metadata, "desktop_column_groups", Dict{String,Any}())
-        group_order = String[]
-        for g in col_groups
-            gname = String(g["name"])
-            push!(group_order, gname)
-            groups[gname] = Dict{String,Any}("collapsed" => false)
-            for cname in g["items"]
-                cdict = get!(attrs, String(cname), Dict{String,Any}())
-                cdict["group"] = gname
-            end
-        end
-        metadata["desktop_column_group_order"] = group_order
+    for group in _jmp_groups(bytes, properties, 17, String[c.name for c in cols])
+        _add_column_group!(metadata, group["name"], group["items"])
     end
     script_groups = _jmp_groups(bytes, properties, 23, String[s.name for s in scripts])
     if !isempty(script_groups)

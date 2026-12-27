@@ -64,6 +64,18 @@ n_rows(dt::DataTable) = isempty(dt.columns) ? 0 : length(dt.columns[1].data)
 n_cols(dt::DataTable) = length(dt.columns)
 column_names(dt::DataTable) = [c.name for c in dt.columns]
 
+function _add_column_group!(metadata, name, members)
+    isempty(members) && return
+    attrs = get!(metadata, "desktop_columns", Dict{String,Any}())
+    groups = get!(metadata, "desktop_column_groups", Dict{String,Any}())
+    order = get!(metadata, "desktop_column_group_order", String[])
+    haskey(groups, name) || push!(order, name)
+    get!(groups, name, Dict{String,Any}("collapsed" => false))
+    for member in members
+        get!(attrs, member, Dict{String,Any}())["group"] = name
+    end
+end
+
 has_column(dt::DataTable, name::Symbol) = has_column(dt, String(name))
 has_column(dt::DataTable, name::AbstractString) =
     any(c -> c.name == name, dt.columns)

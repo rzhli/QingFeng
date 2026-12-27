@@ -40,6 +40,11 @@ using LinearAlgebra
         @test Set(d.patterns) == Set([p1 * p2 * p3 for p1 in ("−", "+") for p2 in ("−", "+") for p3 in ("−", "+")])
         @test d.patterns[1] == "−−−" && d.patterns[end] == "+++"          # sorted left to right
         @test column_names(d.table) == ["Pattern", "Feed Rate", "Catalyst", "Stir Rate", "Percent Reacted"]
+        @test d.table.metadata["desktop_column_group_order"] == ["Factors", "Responses"]
+        attrs = d.table.metadata["desktop_columns"]
+        @test !haskey(attrs, "Pattern")
+        @test all(attrs[factor.name]["group"] == "Factors" for factor in d.factors)
+        @test attrs[y.name]["group"] == "Responses"
         @test d.table["Feed Rate"][1] == 10.0 && d.table["Feed Rate"][end] == 15.0
         @test all(ismissing, d.table["Percent Reacted"])
         @test [s.name for s in d.table.table_scripts] == ["DOE Dialog", "Model"]

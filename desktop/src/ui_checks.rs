@@ -345,6 +345,35 @@ fn formula_editor_keeps_actions_visible_in_small_window() {
 }
 
 #[test]
+fn column_group_titles_span_visible_members_above_the_grid() {
+    let (mut app, _requests) = app();
+    let mut probe = Probe::new(&mut app);
+    grid_fixture(&mut app, 6, 3);
+    app.snapshot.column_options = native!({"attributes": {
+        "Column 2": {"group": "Factors"},
+        "Column 3": {"group": "Factors"},
+        "Column 4": {"group": "Factors"},
+        "Column 5": {"group": "Responses"},
+        "Column 6": {"group": "Responses"}
+    }});
+    for _ in 0..3 { probe.draw(&mut app, Tab::Data, vec![]); }
+    for (name, first, last) in [("Factors", "Column 2", "Column 4"), ("Responses", "Column 5", "Column 6")] {
+        let heading = probe.grid_text(name);
+        let left = probe.grid_text(first);
+        let right = probe.grid_text(last);
+        assert!(heading.bottom() <= left.top());
+        assert!((heading.center().x - (left.center().x + right.center().x) * 0.5).abs() < 2.0);
+        assert!(probe.output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == name && shape.clip_rect.contains_rect(heading))));
+    }
+    let before = probe.grid_text("Column 1");
+    app.snapshot.table_options["header_groups"] = native!(false);
+    for _ in 0..3 { probe.draw(&mut app, Tab::Data, vec![]); }
+    assert!(probe.texts("Factors").is_empty() && probe.texts("Responses").is_empty());
+    assert!(probe.grid_text("Column 1").top() < before.top());
+}
+
+#[test]
 fn hidden_and_frozen_columns_keep_original_cell_indices() {
     let (mut app, requests)=app();
     let mut probe=Probe::new(&mut app);probe.size=[950,740];
@@ -2276,6 +2305,7 @@ fn real_julia_click_grow_drag_select_and_custom_design_make_table() {
     for _ in 0..3 {
         probe.draw(&mut app, Tab::Data, vec![]);
     }
+    assert!(probe.grid_text("Factors").left() < probe.grid_text("Responses").left());
     probe.capture("custom-design-table-reopened.png");
     drop(app);
     worker.join().unwrap();

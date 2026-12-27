@@ -202,6 +202,7 @@ function open_table!(s::Session, path::AbstractString)
     # The native format is Arrow IPC, never delimited text. The connector's
     # generic fallback is a text reader, so dispatch native tables here.
     dt = lowercase(splitext(p)[2]) == ".qf" ? load_table(p) : read_document(p)
+    haskey(dt.metadata, "custom_design_spec") && QFStats._design_column_groups!(dt)
     s.table = dt
     s.source = p
     empty!(s.script)

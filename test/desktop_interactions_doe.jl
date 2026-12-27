@@ -66,6 +66,13 @@ withenv("XDG_CONFIG_HOME"=>mktempdir()) do
         @test old === QingFeng.SESSION[].table
         made=doe_dispatch("custom_design_table"; preview_id=id,run_order="sort_left_to_right",save_x=true,include_order=true)
         @test made["ok"]
+        options=made["snapshot"]["column_options"]
+        @test made["snapshot"]["table_options"]["header_groups"]
+        @test options["group_order"] == ["Factors", "Responses"]
+        @test Set(keys(options["attributes"])) == Set(["X1", "Y"])
+        @test options["attributes"]["X1"]["group"] == "Factors"
+        @test options["attributes"]["Y"]["group"] == "Responses"
+        @test all(!options["groups"][name]["collapsed"] for name in options["group_order"])
         table=QingFeng.SESSION[].table
         @test n_rows(table)==4 && n_cols(table)==6
         @test table !== old
@@ -77,9 +84,23 @@ withenv("XDG_CONFIG_HOME"=>mktempdir()) do
         @test table.metadata["custom_design_spec"]["responses"][1]["units"]=="%"
         path=joinpath(mktempdir(),"custom.qf")
         @test doe_dispatch("save";path)["ok"]
-        @test doe_dispatch("open";path)["ok"]
+        reopened=doe_dispatch("open";path)
+        @test reopened["ok"]
+        @test reopened["snapshot"]["column_options"]["attributes"] == options["attributes"]
         @test column(QingFeng.SESSION[].table,"X1").data==[-1.,-1.,1.,1.]
         @test haskey(QingFeng.SESSION[].table.metadata,"custom_design_spec")
+        legacy=deepcopy(table)
+        for key in ("desktop_columns", "desktop_column_groups", "desktop_column_group_order")
+            delete!(legacy.metadata, key)
+        end
+        save_table(legacy, path)
+        restored=doe_dispatch("open";path)["snapshot"]
+        @test restored["column_options"]["attributes"] == options["attributes"]
+        @test doe_dispatch("column_menu"; table_generation=restored["table_generation"], action="ungroup", columns=["X1", "Y"])["ok"]
+        @test doe_dispatch("save";path)["ok"]
+        ungrouped=doe_dispatch("open";path)["snapshot"]["column_options"]
+        @test isempty(ungrouped["groups"]) && isempty(ungrouped["group_order"])
+        @test !haskey(ungrouped["attributes"]["X1"], "group")
         factors2=vcat(factors,[Dict("name"=>"Batch","kind"=>"categorical","levels"=>["A","B","C"])])
         terms=[[0,0],[1,0],[0,1],[1,1]]
         for criterion in ("d","i")
@@ -110,7 +131,9 @@ withenv("XDG_CONFIG_HOME"=>mktempdir()) do
             @test !doe_dispatch("custom_design_preview";invalid...)["ok"]
             @test QingFeng.SESSION[].table === preserved
         end
-        @test doe_dispatch("custom_design_table";preview_id=disc["data"]["preview_id"])["ok"]
+        without_responses=doe_dispatch("custom_design_table";preview_id=disc["data"]["preview_id"])
+        @test without_responses["ok"]
+        @test without_responses["snapshot"]["column_options"]["group_order"] == ["Factors"]
         @test column(QingFeng.SESSION[].table,"Dose").modeling_type == :Nominal
     end
 end

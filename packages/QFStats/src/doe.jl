@@ -353,6 +353,19 @@ function _run_order!(rows::Vector{Vector{Float64}}, patterns::Vector{String}, or
     return rows[perm], patterns[perm]
 end
 
+function _design_column_groups!(table::DataTable)
+    design = get(table.metadata, "doe", nothing)
+    design isa AbstractDict || return
+    haskey(table.metadata, "desktop_column_groups") && return
+    names = Set(column_names(table))
+    for (key, label) in (("factors", "Factors"), ("responses", "Responses"))
+        entries = get(design, key, nothing)
+        entries isa AbstractVector || continue
+        members = String[entry["name"] for entry in entries if entry isa AbstractDict && get(entry, "name", nothing) in names]
+        QFData._add_column_group!(table.metadata, label, members)
+    end
+end
+
 function _design_table(name::String, factors, responses, rows, patterns, script, model_script)
     cols = Column[]
     push!(cols, Column("Pattern", patterns))
@@ -413,6 +426,7 @@ function _design_table(name::String, factors, responses, rows, patterns, script,
                            "changes" => string(f.changes)) for f in factors],
         "responses" => [Dict("name" => r.name, "goal" => string(r.goal), "lower" => r.lower,
                              "upper" => r.upper, "importance" => r.importance) for r in responses])
+    _design_column_groups!(dt)
     return dt
 end
 
