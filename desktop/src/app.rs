@@ -4139,7 +4139,7 @@ impl Workbench {
                             }
                         });});
                     }
-                    let border = egui::Stroke::new(1.0, Color32::from_gray(190));
+                    let border = egui::Stroke::new(1.0_f32, Color32::from_gray(190));
                     for (name, span) in group_spans {
                         let painter = header_painter.with_clip_rect(span);
                         painter.rect_filled(span, 0.0, Color32::from_gray(245));
