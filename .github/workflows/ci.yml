@@ -4,11 +4,16 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust-desktop-tests:
@@ -19,7 +24,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux GUI dev libraries
         if: runner.os == 'Linux'
@@ -28,7 +33,7 @@ jobs:
           sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev libfontconfig1-dev
 
       - name: Install Julia 1.13
-        uses: julia-actions/setup-julia@v2
+        uses: julia-actions/setup-julia@v3
         with:
           version: "1.13"
 
@@ -36,7 +41,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo registry & target
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -65,61 +70,71 @@ jobs:
           python3 -m py_compile scripts/package_release.py scripts/run_egui.py scripts/test_desktop.py scripts/desktop_build.py
           python3 -m unittest discover -s test -p 'test_*.py'
 
-  julia-desktop-tests:
-    name: Julia Desktop Suite (${{ matrix.os }})
+  julia-tests:
+    name: ${{ matrix.package }} (Julia ${{ matrix.version }}, ${{ matrix.os }}, ${{ matrix.threads }}T)
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest]
+        package: [QFCore, QFData, QFStats, QFPlatforms, QFGraph, QFScript, QFDoc, QFConnectors]
+        os: [ubuntu-24.04]
+        version: ['1']
+        threads: [2]
+        include:
+          - {package: QingFeng, os: ubuntu-24.04, version: '1.13', threads: 2}
+          - {package: QingFeng, os: windows-latest, version: '1.13', threads: 1}
+          - {package: QFCore, os: ubuntu-24.04, version: 'min', threads: 1}
+          - {package: QFData, os: ubuntu-24.04, version: 'min', threads: 1}
+          - {package: QFData, os: macos-latest, version: '1', threads: 1}
+    env:
+      JULIA_NUM_THREADS: ${{ matrix.threads }}
+      PROJECT_DIR: ${{ matrix.package == 'QingFeng' && '.' || format('packages/{0}', matrix.package) }}
+      COVERAGE: ${{ matrix.os == 'ubuntu-24.04' && matrix.version != 'min' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install Julia 1.13
-        uses: julia-actions/setup-julia@v2
-        with:
-          version: "1.13"
-
-      - name: Cache Julia depot
-        uses: actions/cache@v4
-        with:
-          path: ~/.julia
-          key: julia-${{ runner.os }}-1.13-${{ hashFiles('Project.toml', 'packages/*/Project.toml') }}
-          restore-keys: julia-${{ runner.os }}-1.13-
-
-      - name: Instantiate & test root desktop suite
-        shell: bash
-        run: |
-          julia --project=. -e 'using Pkg; Pkg.instantiate()'
-          julia --startup-file=no --project=. test/startup.jl
-          julia --startup-file=no --project=. test/runtests.jl
-
-  julia-all-packages:
-    name: Julia All 8 Sub-Packages (ubuntu-24.04)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install CJK fallback fonts for CairoMakie tests
+      - name: Install CJK fallback fonts for CairoMakie
+        if: runner.os == 'Linux' && (matrix.package == 'QFGraph' || matrix.package == 'QingFeng')
         run: |
           sudo apt-get update
           sudo apt-get install -y fonts-noto-cjk fontconfig
           fc-cache -f
 
-      - name: Install Julia 1.13
-        uses: julia-actions/setup-julia@v2
+      - uses: julia-actions/setup-julia@v3
         with:
-          version: "1.13"
+          version: ${{ matrix.version }}
+          project: ${{ env.PROJECT_DIR }}
+          show-versioninfo: true
 
-      - name: Cache Julia depot
-        uses: actions/cache@v4
+      - uses: julia-actions/cache@v3
         with:
-          path: ~/.julia
-          key: julia-Linux-1.13-${{ hashFiles('Project.toml', 'packages/*/Project.toml') }}
-          restore-keys: julia-Linux-1.13-
+          delete-old-caches: false
 
-      - name: Run full workspace test suite (scripts/test_all.jl)
+      - uses: julia-actions/julia-buildpkg@v1
+        with:
+          project: ${{ env.PROJECT_DIR }}
+
+      - name: Check root environment and fresh-process desktop startup
+        if: matrix.package == 'QingFeng'
         shell: bash
         run: |
-          julia --project=. -e 'using Pkg; Pkg.instantiate()'
-          julia --startup-file=no --project=. scripts/test_all.jl
+          julia --startup-file=no --project=. -e 'using Pkg; Pkg.resolve(); using QingFeng'
+          julia --startup-file=no --project=. test/startup.jl
+
+      - uses: julia-actions/julia-runtest@v1
+        with:
+          project: ${{ env.PROJECT_DIR }}
+          coverage: ${{ env.COVERAGE }}
+
+      - uses: julia-actions/julia-processcoverage@v1
+        if: env.COVERAGE == 'true'
+        with:
+          directories: ${{ env.PROJECT_DIR }}/src${{ hashFiles(format('{0}/ext/*.jl', env.PROJECT_DIR)) && format(',{0}/ext', env.PROJECT_DIR) || '' }}
+
+      - uses: actions/upload-artifact@v7
+        if: env.COVERAGE == 'true'
+        with:
+          name: coverage-${{ matrix.package }}
+          path: lcov.info
+          if-no-files-found: error
+          retention-days: 7

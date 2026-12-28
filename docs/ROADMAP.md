@@ -29,14 +29,14 @@ P8  QingFeng Desktop (Rust/egui + jlrs native)    [█████████�
 | **Graph & Visualization** | 95% | 60 CairoMakie 2D/3D/Ternary plot renderers + Graph Builder, Bubble, Scatterplot Matrix, Parallel, Cell, 3D Scatter, Contour, Ternary, Surface, Interactive Prediction & Contour Profilers with smooth Design Space shading, rotatable 3D surfaces, bold axes, and content-addressed plot caching |
 | **Tables, Rows & Cols** | Complete | 13 table ops incl. visual **QingFeng Query Builder** (`SELECT/WHERE/GROUP BY/ORDER BY/LIMIT`), full Row & Column management, column properties (`Coding`, `DesignRole`, `ResponseLimits`, `Units`, `SpecLimits`, `Formula`, `Notes`), table variables (`Design`, `Source`, `Notes`), grouped scripts, Header Graphs bar-click brushing with automatic `Σ` recalculation, OS clipboard multi-row paste (`Ctrl+V` / `Ctrl+Shift+V`) & input context menus |
 | **Scripts, Docs & Connectors** | Complete | QingFeng Script & Julia Script editors, live Scripting Index, Snippets, Bracket Balance, Folding, Step Debugger; Journal/Project/Workflow/Notebook/Dashboard/Add-In I/O; Excel Wizard, Import Multiple Files, SQLite, PostgreSQL, ODBC, HDF5, Parquet, HTML publish; worked bioprocess examples (`examples/depth-filtration.qf`, `examples/bioprocess-timing.qf` + `examples/README.md`) |
-| **Multi-Window Desktop & Packaging** | Complete (Linux/Win) | True OS native windows (minimize/maximize/4-edge resize) for Home, Data Table, Reports, DOE Builders, Fit Model, Tables/Query Builder, Bayes Opt Simulator, Sample Size, Documents, and Script Editors; EN/ZH bilingual UI; 5-job GitHub Actions CI + self-contained offline installers bundling Julia 1.13 runtime for Linux (`.pkg.tar.zst`, `.deb`, `.tar.gz`) and Windows (NSIS `.exe`, `.zip`) |
+| **Multi-Window Desktop & Packaging** | Complete (Linux/Win) | True OS native windows (minimize/maximize/4-edge resize) for Home, Data Table, Reports, DOE Builders, Fit Model, Tables/Query Builder, Bayes Opt Simulator, Sample Size, Documents, and Script Editors; EN/ZH bilingual UI; GitHub Actions test matrix + self-contained offline installers bundling Julia 1.13 runtime for Linux (`.pkg.tar.zst`, `.deb`, `.tar.gz`) and Windows (NSIS `.exe`, `.zip`) |
 
 ---
 
 ## Upcoming Milestones & To-Do Features
 
 ### `v0.0.2` — macOS Support, Plot Canvas Brushing & UX Refinements
-- [x] **Automated CI/CD & Self-Contained Offline Installers** *(shipped in `v0.0.1`)*: 5-job GitHub Actions CI + self-contained Linux (`.pkg.tar.zst`, `.deb`, `.tar.gz`) and Windows (`.zip`, NSIS `.exe`) offline installers with bundled Julia 1.13 runtime, offline precompilation, and zero-Julia smoke tests
+- [x] **Automated CI/CD & Self-Contained Offline Installers** *(shipped in `v0.0.1`)*: GitHub Actions runs each Julia package independently, checks desktop startup on Linux and Windows, and retains Linux LCOV reports for seven days. Self-contained Linux (`.pkg.tar.zst`, `.deb`, `.tar.gz`) and Windows (`.zip`, NSIS `.exe`) installers bundle Julia 1.13 and support offline precompilation and smoke tests without system Julia.
 - [ ] **Optional Prebuilt Dependency Sysimage**: distribute optional prebuilt dependency sysimages alongside installers for sub-second cold starts
 - [ ] **macOS Support**: Universal / Apple Silicon `.app` + `.dmg` build and testing
 - [ ] **Report & Graph Interactivity**:

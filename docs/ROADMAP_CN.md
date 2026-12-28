@@ -29,14 +29,14 @@ P8  QingFeng Desktop（Rust/egui + jlrs 多窗口桌面） [██████�
 | **图形与可视化** | 95% | 60 种 CairoMakie 2D/3D/三元图渲染器，图形生成器、气泡图、散点图矩阵、平行图、方格图、三维散点、等高线、三元图、曲面图，以及带平滑设计空间阴影、独立旋转 3D 曲面、粗体坐标轴与内容寻址磁盘缓存的交互式刻画器 |
 | **数据表、行与列** | 已完成 | 全部 13 项表操作（含可视化 **QingFeng 查询生成器**）、完整行/列菜单、列属性（`Coding`/`DesignRole`/`ResponseLimits`/`Units`/`SpecLimits`/`Formula`/`Notes`）、表变量（`Design`/`Source`/`Notes`）、分组脚本、列分布直方图点击刷选并自动重算 `Σ` 统计量、原生系统剪贴板多行多列粘贴（`Ctrl+V` / `Ctrl+Shift+V`）与输入框右键菜单 |
 | **脚本、文档与连接器** | 已完成 | QingFeng 脚本与 Julia 脚本编辑器、实时脚本索引、代码段库、括号匹配、代码折叠、逐句调试器；记录/项目/工作流/笔记本/仪表板/插件；Excel 向导、批量导入、SQLite/PostgreSQL/ODBC/HDF5/Parquet 与自包含 HTML 发布；完整生物工艺案例（`examples/depth-filtration.qf`、`examples/bioprocess-timing.qf` + `examples/README.md`） |
-| **原生多窗口桌面与分发** | 已完成（Linux/Win） | 主窗口、数据表、报告、DOE 设计器、拟合模型、表操作/查询生成器、Bayes 优化模拟器、样本量分析器、文档与脚本编辑器均为原生系统窗口；中英文双语界面；5 任务全量 GitHub Actions CI + 内置 Julia 1.13 运行时的全自包含离线安装包（Linux `.pkg.tar.zst` / `.deb` / `.tar.gz`、Windows NSIS `.exe` / `.zip`） |
+| **原生多窗口桌面与分发** | 已完成（Linux/Win） | 主窗口、数据表、报告、DOE 设计器、拟合模型、表操作/查询生成器、Bayes 优化模拟器、样本量分析器、文档与脚本编辑器均为原生系统窗口；中英文双语界面；GitHub Actions 测试矩阵 + 内置 Julia 1.13 运行时的全自包含离线安装包（Linux `.pkg.tar.zst` / `.deb` / `.tar.gz`、Windows NSIS `.exe` / `.zip`） |
 
 ---
 
 ## 待实现功能与后续版本规划
 
 ### `v0.0.2` — macOS 支持、报告图联动刷选与交互打磨
-- [x] **自动化 CI/CD 与全自包含离线安装包**（*已在 `v0.0.1` 完成*）：5 任务全量 CI + Linux（`.pkg.tar.zst`、`.deb`、`.tar.gz`）与 Windows（`.zip`、NSIS `.exe`）自包含离线安装包（内置 Julia 1.13、安装期离线预编译、无系统 Julia 冒烟测试）
+- [x] **自动化 CI/CD 与全自包含离线安装包**（*已在 `v0.0.1` 完成*）：GitHub Actions 独立测试各 Julia 包，在 Linux 和 Windows 检查桌面启动，保留 Linux 的 LCOV 报告 7 天。Linux（`.pkg.tar.zst`、`.deb`、`.tar.gz`）与 Windows（`.zip`、NSIS `.exe`）自包含离线安装包内置 Julia 1.13，支持安装期离线预编译和无系统 Julia 冒烟测试。
 - [ ] **可选预构建依赖 sysimage 分发**：随安装包提供可选预编译 sysimage 进一步缩短首次冷启动时间
 - [ ] **macOS 平台支持**：Apple Silicon / Universal `.app` 与 `.dmg` 打包测试
 - [ ] **图形与数据表深度联动**：
