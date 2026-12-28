@@ -87,8 +87,9 @@ withenv("XDG_CONFIG_HOME" => mktempdir()) do
         @test screen_call("dsd_table";preview_id=id)["ok"]
         table = QingFeng.SESSION[].table
         @test n_rows(table) == 13 && all(ismissing, column(table,"Y\"响应").data)
-        @test only(column(table,"温度*℃").properties).text == "℃"
-        @test only(column(table,"Y\"响应").properties).text == "g/L"
+        @test get_property(column(table,"温度*℃"), DesignRole).role == "Continuous"
+        @test get_property(column(table,"温度*℃"), Units).text == "℃"
+        @test get_property(column(table,"Y\"响应"), Units).text == "g/L"
         @test table.metadata["definitive_screening_spec"]["responses"][1]["detection_lower"] == "0.1"
         x = column(table,"温度*℃").data
         column(table,"Y\"响应").data .= [2+3x[i]+0.2x[i]^2+0.0001i for i in 1:13]
