@@ -105,6 +105,13 @@ end
 struct ModelTerm
     factors::Vector{Int}
     powers::Vector{Int}
+    scheffe::Bool
+end
+ModelTerm(factors, powers) = ModelTerm(factors, powers, false)
+scheffe_cubic(first::Integer, second::Integer) = ModelTerm([first, second], [1, 1], true)
+function _scheffe_value(term, row)
+    first, second = term.factors
+    return row[first] * row[second] * (row[first] - row[second])
 end
 intercept_term() = ModelTerm([1], [0])
 main_effect(i::Integer) = ModelTerm([Int(i)], [1])
@@ -125,6 +132,10 @@ rsm_model(factors::AbstractVector{DOEFactor}) =
 
 function term_label(t::ModelTerm, factors::AbstractVector{DOEFactor})
     _is_intercept(t) && return "Intercept"
+    if t.scheffe
+        first, second = (factors[index].name for index in t.factors)
+        return "$first*$second*($first-$second)"
+    end
     parts = String[]
     for (f, p) in zip(t.factors, t.powers)
         for _ in 1:p
@@ -151,6 +162,7 @@ end
 # continuous factors, Int level index for nominal ones.
 function _term_value(t::ModelTerm, factors, row::Vector{Float64})
     _is_intercept(t) && return [1.0]
+    t.scheffe && return [_scheffe_value(t, row)]
     v = [1.0]
     for (fi, p) in zip(t.factors, t.powers)
         f = factors[fi]
@@ -167,6 +179,12 @@ end
 
 function _term_names(t::ModelTerm, factors)
     _is_intercept(t) && return ["Intercept"]
+    if t.scheffe
+        length(unique(t.factors)) == 2 && length(t.factors) == 2 &&
+            all(index -> factors[index].kind === :mixture, t.factors) ||
+            throw(ArgumentError("Scheffe Cubic requires two different mixture factors."))
+        return [term_label(t, factors)]
+    end
     names = [""]
     for (fi, p) in zip(t.factors, t.powers)
         f = factors[fi]
@@ -200,6 +218,9 @@ function _write_term_value!(out::AbstractVector{Float64}, offset::Int, t::ModelT
                             buf1::Vector{Float64}, buf2::Vector{Float64})
     if _is_intercept(t)
         @inbounds out[offset] = 1.0
+        return offset + 1
+    elseif t.scheffe
+        out[offset] = _scheffe_value(t, row)
         return offset + 1
     end
     len = 1
@@ -337,10 +358,10 @@ function _natural(f::DOEFactor, c::Float64)
     return f.levels[Int(c)]
 end
 
-function _run_order!(rows::Vector{Vector{Float64}}, patterns::Vector{String}, order::Symbol, seed)
+function _run_permutation(rows, order::Symbol, seed)
     order in (:randomize, :sort_left_to_right, :sort_right_to_left, :keep_the_same) ||
         throw(ArgumentError("run_order must be :randomize, :sort_left_to_right, :sort_right_to_left or :keep_the_same."))
-    perm = if order === :randomize
+    return if order === :randomize
         rng = seed === nothing ? Random.default_rng() : Random.MersenneTwister(seed)
         Random.randperm(rng, length(rows))
     elseif order === :sort_left_to_right
@@ -350,6 +371,10 @@ function _run_order!(rows::Vector{Vector{Float64}}, patterns::Vector{String}, or
     else
         collect(eachindex(rows))
     end
+end
+
+function _run_order!(rows::Vector{Vector{Float64}}, patterns::Vector{String}, order::Symbol, seed)
+    perm = _run_permutation(rows, order, seed)
     return rows[perm], patterns[perm]
 end
 
@@ -460,7 +485,11 @@ function _factor_script(f::DOEFactor; list_levels::Bool = false)
     end
     return "Add Factor(Discrete Numeric, {" * join(f.levels, ", ") * "}, \"$(f.name)\", $(_changes_code(f.changes)))"
 end
-_term_script(t::ModelTerm) = "Add Term(" * join(["{$f, $p}" for (f, p) in zip(t.factors, t.powers)], ", ") * ")"
+function _term_script(term::ModelTerm, directive = "Add Term")
+    args = term.scheffe ? "Scheffe Cubic($(join(term.factors, ", ")))" :
+        join(["{$factor, $power}" for (factor, power) in zip(term.factors, term.powers)], ", ")
+    return "$directive($args)"
+end
 _order_name(o::Symbol) = Dict(:randomize => "Randomize", :sort_left_to_right => "Sort Left to Right",
                               :sort_right_to_left => "Sort Right to Left", :keep_the_same => "Keep the Same")[o]
 
@@ -479,6 +508,7 @@ function model_script(factors, terms::AbstractVector{ModelTerm}, responses; rs::
             push!(parts, QFData._colref(factors[f].name))
         end
         e = join(parts, " * ")
+        t.scheffe && (e *= " * ($(parts[1]) - $(parts[2]))")
         if length(parts) == 1
             f1 = factors[t.factors[1]]
             rs && f1.kind === :continuous && (e *= " & RS")
@@ -1024,14 +1054,15 @@ end
 
 function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
                        starts::Integer = 10, seed = nothing, grid::Integer = 5,
+                       alias_terms::AbstractVector{ModelTerm} = ModelTerm[],
                        possible_terms::AbstractVector{ModelTerm} = ModelTerm[],
                        prior_precision::Float64 = 1.0,
                        fixed_rows::Vector{Vector{Float64}} = Vector{Float64}[],
                        candidate_rows = nothing, region_rows = nothing,
                        feasible = nothing, coordinate_candidates = nothing)
-    criterion in (:d, :i, :bayesian_d, :bayesian_i) ||
-        throw(ArgumentError("criterion must be :d, :i, :bayesian_d or :bayesian_i."))
-    is_bayes = criterion in (:bayesian_d, :bayesian_i)
+    criterion in (:d, :i, :a, :alias, :bayesian_d, :bayesian_i) ||
+        throw(ArgumentError("criterion must be :d, :i, :a, :alias, :bayesian_d or :bayesian_i."))
+    is_bayes = criterion in (:bayesian_d, :bayesian_i) || !isempty(possible_terms)
     (isempty(terms) && (!is_bayes || isempty(possible_terms))) &&
         throw(ArgumentError("The model needs at least one term."))
     k = length(factors)
@@ -1091,6 +1122,8 @@ function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
         reg = region_rows === nothing ? _region_rows(facs; grid = grid, rng = rng) : region_rows
         Xr, _ = model_matrix(reg, facs, search_terms)
         Mreg = Xr' * Xr ./ size(Xr, 1)
+    elseif criterion === :a
+        Mreg[LinearAlgebra.diagind(Mreg)] .= 1.0
     end
     Mbuf = Matrix{Float64}(undef, ncols_search, ncols_search)
     Ibuf = Matrix{Float64}(undef, ncols_search, ncols_search)
@@ -1098,10 +1131,39 @@ function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
     rowbuf = Vector{Float64}(undef, ncols_search)
     buf1 = Vector{Float64}(undef, max(ncols_search, 8))
     buf2 = Vector{Float64}(undef, max(ncols_search, 8))
-    score(X) = criterion === :bayesian_d ?
-        _bayesian_logdet!(Mbuf, X, prior) :
-        criterion === :bayesian_i ? -_bayesian_i_criterion!(Mbuf, Ibuf, X, Mreg, prior) :
-        criterion === :d ? _xtx_logdet!(Mbuf, X) : -_i_criterion!(Mbuf, Ibuf, X, Mreg)
+    reference = nothing
+    if criterion === :alias
+        isempty(alias_terms) && throw(ArgumentError("Alias optimality requires at least one alias term."))
+        _, reference = _optimal_rows(factors, terms; runs, criterion = is_bayes ? :bayesian_d : :d,
+            starts, seed, grid, possible_terms, prior_precision, fixed_rows, candidate_rows, region_rows,
+            feasible, coordinate_candidates)
+        baseline, _ = model_matrix(reference, facs, search_terms)
+        limit = _bayesian_logdet!(Mbuf, baseline, prior) + ncols_search * log(0.95)
+        aliases, _ = model_matrix(reference, facs, alias_terms)
+        alias_row = zeros(size(aliases, 2))
+        bias = zeros(ncols_search, size(aliases, 2))
+    end
+    function score(matrix, settings)
+        if criterion === :alias
+            LinearAlgebra.mul!(Mbuf, matrix', matrix)
+            for index in eachindex(prior.diag)
+                Mbuf[index, index] += prior.diag[index]
+            end
+            factorization = LinearAlgebra.cholesky!(LinearAlgebra.Symmetric(Mbuf); check = false)
+            LinearAlgebra.issuccess(factorization) || return -Inf
+            determinant = 2sum(log, LinearAlgebra.diag(factorization.U))
+            determinant < limit && return determinant - limit
+            for index in eachindex(settings)
+                _fill_model_row!(aliases, index, facs, alias_terms, settings[index], alias_row, buf1, buf2)
+            end
+            LinearAlgebra.mul!(bias, matrix', aliases)
+            LinearAlgebra.ldiv!(factorization, bias)
+            return inv(1.0 + sum(abs2, bias))
+        elseif criterion in (:d, :bayesian_d)
+            return is_bayes ? _bayesian_logdet!(Mbuf, matrix, prior) : _xtx_logdet!(Mbuf, matrix)
+        end
+        return is_bayes ? -_bayesian_i_criterion!(Mbuf, Ibuf, matrix, Mreg, prior) : -_i_criterion!(Mbuf, Ibuf, matrix, Mreg)
+    end
     # Prepare bounded pool of candidate rows for fast mixture/constrained row exchange
     cand_pool = if has_mixture && candidate_rows !== nothing
         nc = length(candidate_rows)
@@ -1211,9 +1273,13 @@ function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
     end
     best_rows = Vector{Float64}[]
     best_score = -Inf
-    for _ in 1:starts
-        added = [_make_start_row(r) for r in length(fixed_rows)+1:runs]
-        rows = vcat(deepcopy(fixed_rows), added)
+    for start in 1:starts
+        rows = if start == 1 && reference !== nothing
+            deepcopy(reference)
+        else
+            added = [_make_start_row(r) for r in length(fixed_rows)+1:runs]
+            vcat(deepcopy(fixed_rows), added)
+        end
         X, _ = model_matrix(rows, facs, search_terms)
         # A singular old design may need several coordinates to change before
         # it estimates the expanded model. Use a ridge objective only to find
@@ -1256,7 +1322,7 @@ function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
             end
             LinearAlgebra.rank(main_X) == p || continue
         end
-        cur = score(X)
+        cur = score(X, rows)
         improved = true
         passes = 0
         while improved && passes < 50
@@ -1264,7 +1330,7 @@ function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
             passes += 1
             for r in length(fixed_rows)+1:runs
                 if has_mixture
-                    cur_new, imp_m = _try_mixture_moves!(X, rows, r, () -> score(X), cur)
+                    cur_new, imp_m = _try_mixture_moves!(X, rows, r, () -> score(X, rows), cur)
                     if imp_m
                         cur = cur_new
                         improved = true
@@ -1279,7 +1345,7 @@ function _optimal_rows(factors, terms; runs::Integer, criterion::Symbol = :d,
                         rows[r][i] = v
                         feasible === nothing || feasible(rows[r]) || continue
                         _fill_model_row!(X, r, facs, search_terms, rows[r], rowbuf, buf1, buf2)
-                        s = score(X)
+                        s = score(X, rows)
                         if s > bests + 1e-10
                             bestv, bests = v, s
                         end
@@ -1308,7 +1374,10 @@ end
 
 Coordinate-exchange optimal design for the model `terms`: D-optimal
 (`criterion = :d`, maximizes |X'X|) or I-optimal (`:i`, minimizes the
-average prediction variance over the design region). Bayesian D (`:bayesian_d`)
+average prediction variance over the design region). A-optimality (`:a`) minimizes
+the trace of the coefficient covariance. Alias optimality (`:alias`) minimizes
+the squared Frobenius norm of the alias matrix while retaining at least 95% of
+the D efficiency of a reference search. Bayesian D (`:bayesian_d`)
 maximizes |X'X + K| with `terms` required and `alias_terms` as possible effects;
 K has zero precision for required coefficients and unit precision for possible
 coefficients in the coded basis (relative to error variance). The prior supports
@@ -1335,9 +1404,10 @@ function custom_design(factors::AbstractVector{DOEFactor}, terms::AbstractVector
                        candidate_rows = nothing, region_rows = nothing,
                        feasible = nothing, coordinate_candidates = nothing)
     eff_possible = isempty(possible_terms) && criterion === :bayesian_d ? alias_terms : possible_terms
-    eff_criterion = !isempty(possible_terms) ? (criterion === :i ? :bayesian_i : :bayesian_d) : criterion
+    eff_criterion = isempty(possible_terms) ? criterion :
+        criterion === :i ? :bayesian_i : criterion === :d ? :bayesian_d : criterion
     facs, rows = _optimal_rows(factors, terms; runs, criterion = eff_criterion, starts, seed, grid,
-        possible_terms = eff_possible, prior_precision = prior_precision,
+        alias_terms, possible_terms = eff_possible, prior_precision = prior_precision,
         fixed_rows, candidate_rows, region_rows, feasible, coordinate_candidates)
     patterns = [_pattern(facs, r) for r in rows]
     rows, patterns = _run_order!(rows, patterns, run_order, seed)
@@ -1345,13 +1415,11 @@ function custom_design(factors::AbstractVector{DOEFactor}, terms::AbstractVector
     seed === nothing || push!(directives, "Set Random Seed($seed)")
     push!(directives, "Number of Starts($starts)")
     append!(directives, [_term_script(t) for t in terms])
-    for t in possible_terms
-        push!(directives, "Add Potential Term(" * join(["{$f, $p}" for (f, p) in zip(t.factors, t.powers)], ", ") * ")")
-    end
-    append!(directives, ["Add Alias Term(" * join(["{$f, $p}" for (f, p) in zip(t.factors, t.powers)], ", ") * ")" for t in alias_terms])
+    append!(directives, [_term_script(term, "Add Potential Term") for term in possible_terms])
+    append!(directives, [_term_script(term, "Add Alias Term") for term in alias_terms])
     crit_label = eff_criterion === :bayesian_d ? "Bayesian D" :
                  eff_criterion === :bayesian_i ? "Bayesian I" :
-                 eff_criterion === :d ? "D" : "I"
+                 eff_criterion === :alias ? "Alias" : uppercase(string(eff_criterion))
     push!(directives, "Set Sample Size($runs)",
           "Optimality Criterion(Make $(crit_label)-Optimal Design)", "Make Design",
           "Set Run Order($(_order_name(run_order)))", "Make Table")

@@ -102,6 +102,7 @@ function _doe_build(dt::DataTable, roles::RoleSpec, opts::Dict{Symbol,Any}, desi
                                        criterion = get(opts, :criterion, :d), starts = Int(get(opts, :starts, 10)),
                                        seed = seed,
                                        alias_terms = QFStats.ModelTerm[t for t in get(opts, :alias_terms, QFStats.ModelTerm[])],
+                                       possible_terms = QFStats.ModelTerm[term for term in get(opts, :possible_terms, QFStats.ModelTerm[])],
                                        run_order = get(opts, :run_order, :keep_the_same),
                                        grid = Int(get(opts, :grid, 5)), name = name)
     elseif design === :definitive_screening

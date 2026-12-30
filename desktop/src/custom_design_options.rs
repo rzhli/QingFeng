@@ -132,6 +132,23 @@ impl CustomDesign {
             ("alias_terms", &mut restored.aliases),
         ] {
             for term in definition[key].as_array().into_iter().flatten() {
+                if let Some(pair) = term["scheffe"].as_array() {
+                    if pair.len() != 2 || key != "terms" {
+                        return false;
+                    }
+                    let mut powers = vec![0; k];
+                    for value in pair {
+                        let Some(index) = value.as_u64().filter(|index| (1..=k as u64).contains(index)) else {
+                            return false;
+                        };
+                        powers[index as usize - 1] = SCHEFFE;
+                    }
+                    if !valid_term(&restored.factors, &powers) {
+                        return false;
+                    }
+                    target.push(powers);
+                    continue;
+                }
                 let Some(powers) = term.as_array() else {
                     return false;
                 };
@@ -151,6 +168,8 @@ impl CustomDesign {
         if restored.terms.is_empty() {
             restored.terms = restored.main_terms();
         }
+        restored.manual_aliases = definition["alias_terms"].is_array();
+        restored.refresh_aliases();
         let raw_est = strings(&definition["term_estimability"]);
         restored.term_estimability = if raw_est.len() == restored.terms.len() {
             raw_est
@@ -164,6 +183,10 @@ impl CustomDesign {
         restored.seed = definition["seed"].as_u64().unwrap_or(12345);
         restored.center_points = definition["center_points"].as_u64().unwrap_or(0) as usize;
         restored.replicates = definition["replicates"].as_u64().unwrap_or(0) as usize;
+        restored.random_blocks = definition["random_block_size"].as_u64().unwrap_or(0) > 1;
+        restored.block_size = definition["random_block_size"].as_u64().unwrap_or(2).max(2) as usize;
+        restored.disallowed_script = text_value(&definition["disallowed_script"], "");
+        restored.script_enabled = !restored.disallowed_script.is_empty();
         restored.coefficient = text_value(&definition["coefficient"], "1");
         restored.coefficients = strings(&definition["coefficients"]);
         restored.profile_values = strings(&definition["profile_values"]);
@@ -226,7 +249,12 @@ impl CustomDesign {
 
     pub(super) fn run_options_ui(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(t("Center Points", "中心点数"));
+            ui.checkbox(&mut self.random_blocks, t("Group runs into random blocks of size:", "将试验分组为随机区组，大小为："));
+            ui.add_enabled(self.random_blocks, egui::DragValue::new(&mut self.block_size).range(2..=2000));
+        });
+        ui.add_space(10.0);
+        egui::Grid::new("additional_runs").show(ui, |ui| {
+            ui.label(t("Number of Center Points:", "中心点数："));
             let continuous = self.factors.iter().all(|f| f.kind == "continuous");
             ui.add_enabled(
                 continuous,
@@ -236,49 +264,53 @@ impl CustomDesign {
                 "Center points require continuous factors.",
                 "中心点要求所有因子均为连续因子。",
             ));
-            ui.label(t("Replicate Runs", "重复试验次数"));
+            ui.end_row();
+            ui.label(t("Number of Replicate Runs:", "重复试验次数："));
             ui.add(egui::DragValue::new(&mut self.replicates).range(0..=99));
+            ui.end_row();
         });
-        ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.strong(t("Number of Runs:", "试验次数："));
+        egui::Grid::new("number_of_runs").show(ui, |ui| {
             if ui
                 .radio_value(
                     &mut self.run_choice,
                     "minimum".into(),
-                    format!("{} ({})", t("Minimum", "最小值"), self.minimum_runs),
+                    t("Minimum", "最小值"),
                 )
                 .clicked()
             {
                 self.runs = self.minimum_runs;
             }
+            ui.label(self.minimum_runs.to_string());
+            ui.end_row();
             if ui
                 .radio_value(
                     &mut self.run_choice,
                     "recommended".into(),
-                    format!("{} ({})", t("Recommended", "推荐"), self.recommended_runs),
+                    t("Default", "默认值"),
                 )
                 .clicked()
             {
                 self.runs = self.recommended_runs;
             }
+            ui.label(self.recommended_runs.to_string());
+            ui.end_row();
             ui.radio_value(
                 &mut self.run_choice,
                 "user".into(),
                 t("User Specified", "用户指定"),
             );
-            ui.add_enabled(
-                self.run_choice == "user",
-                egui::DragValue::new(&mut self.runs).range(self.minimum_runs..=2000),
-            );
+            if ui.add(egui::DragValue::new(&mut self.runs).range(self.minimum_runs..=2000)).changed() {
+                self.run_choice = "user".into();
+            }
+            ui.end_row();
         });
         let total = (self.runs + self.center_points) * (self.replicates + 1);
-        ui.label(format!(
-            "{}: {total} = ({} + {}) × ({} + 1)",
-            t("Total Runs", "总试验次数"),
-            self.runs,
-            self.center_points,
-            self.replicates
-        ));
-        ui.small(t("Center points are added to the base design; each replicate repeats the whole design including center points.","中心点添加到基础设计；每次重复复制包含中心点的整套设计。"));
+        if total != self.runs {
+            ui.small(format!("{}: {total} = ({} + {}) × ({} + 1)",
+                t("Total Runs", "总试验次数"), self.runs, self.center_points, self.replicates));
+        }
         if total > 2000 {
             ui.colored_label(
                 Color32::DARK_RED,
@@ -291,10 +323,24 @@ impl CustomDesign {
     }
 
     pub(super) fn constraints_ui(&mut self, ui: &mut Ui) {
-        ui.checkbox(
-            &mut self.linear_enabled,
-            t("Specify Linear Constraints", "指定线性约束"),
-        );
+        for (label, linear, filter, script) in [
+            (t("None", "无"), false, false, false),
+            (t("Specify Linear Constraints", "指定线性约束"), true, false, false),
+            (t("Use Disallowed Combinations Filter", "使用不被允许的组合过滤器"), false, true, false),
+            (t("Use Disallowed Combinations Script", "使用不被允许的组合脚本"), false, false, true),
+        ] {
+            let active = if linear { self.linear_enabled } else if filter { self.disallowed_enabled }
+                else if script { self.script_enabled } else { !self.linear_enabled && !self.disallowed_enabled && !self.script_enabled };
+            if ui.radio(active, label).clicked() {
+                self.linear_enabled = linear;
+                self.disallowed_enabled = filter;
+                self.script_enabled = script;
+            }
+        }
+        if self.script_enabled {
+            ui.small(t("Exclude rows where this formula is true, e.g. (:X1 > 0) & (:X2 == \"L1\").", "排除满足公式的试验，例如 (:X1 > 0) & (:X2 == \"L1\")。"));
+            ui.add(egui::TextEdit::multiline(&mut self.disallowed_script).desired_rows(3).code_editor());
+        }
         if self.linear_enabled {
             ui.small(t(
                 "Coefficients use the factors' original units. All inequalities must hold.",
@@ -358,13 +404,6 @@ impl CustomDesign {
                 });
             }
         }
-        ui.checkbox(
-            &mut self.disallowed_enabled,
-            t(
-                "Use Disallowed Combinations Filter",
-                "使用不被允许的组合过滤器",
-            ),
-        );
         if self.disallowed_enabled {
             ui.small(t("Each row excludes a matching combination. Leave a factor blank to match any value.","每行排除一个匹配组合；因子留空表示任意值。"));
             let mut remove = None;
@@ -425,9 +464,6 @@ impl CustomDesign {
                         .collect(),
                 );
             }
-        }
-        if !self.linear_enabled && !self.disallowed_enabled {
-            ui.label(t("None", "无"));
         }
     }
 
@@ -528,6 +564,8 @@ impl CustomDesign {
         self.disallowed.clear();
         self.linear_enabled = false;
         self.disallowed_enabled = false;
+        self.script_enabled = false;
+        self.disallowed_script.clear();
         self.factor_selection.clear();
         self.term_selection.clear();
         self.alias_selection.clear();

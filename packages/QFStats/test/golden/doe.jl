@@ -140,6 +140,19 @@ using LinearAlgebra
         io = custom_design([A, B], rsm_model([A, B]); runs = 9, criterion = :i, seed = 11, starts = 4)
         @test isfinite(io.info[:average_variance]) && any(r -> any(==(0.0), r), io.rows)
         @test occursin("Make I-Optimal Design", io.script)
+        a_design = custom_design([A, B], main_effects_model(2); runs = 8, criterion = :a, seed = 11, starts = 3)
+        @test a_design.info[:a_efficiency] > 99.9
+        @test occursin("Make A-Optimal Design", a_design.script)
+        alias_terms = [interaction(1, 2)]
+        reference = custom_design([A, B], main_effects_model(2); runs = 7, seed = 11, starts = 2)
+        reduced = custom_design([A, B], main_effects_model(2); runs = 7, criterion = :alias, alias_terms, seed = 11, starts = 2)
+        @test reduced.info[:d_efficiency] >= 0.95 * reference.info[:d_efficiency] - 1e-8
+        @test norm(evaluate_design(reduced; alias_terms).alias_matrix) <= norm(evaluate_design(reference; alias_terms).alias_matrix) + 1e-8
+        @test_throws ArgumentError custom_design([A, B], main_effects_model(2); runs = 7, criterion = :alias)
+        blend = [mixture_factor("Left"), mixture_factor("Right")]
+        matrix, labels = model_matrix([[0.25, 0.75], [0.75, 0.25]], blend, [interaction(1, 2), QFStats.scheffe_cubic(1, 2)])
+        @test labels == ["Left*Right", "Left*Right*(Left-Right)"]
+        @test matrix ≈ [0.1875 -0.09375; 0.1875 0.09375]
         blk = custom_design([A, B, blocking_factor("Station", 4)], interactions_model(2); runs = 8, seed = 2, starts = 3)
         @test [r[3] for r in blk.rows] == [1, 1, 1, 1, 2, 2, 2, 2]
         @test blk.table["Station"] == [1, 1, 1, 1, 2, 2, 2, 2] && modeling_type(column(blk.table, "Station")) === :Nominal

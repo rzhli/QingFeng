@@ -43,7 +43,7 @@ const _DESKTOP_OPERATIONS = Set((
     "fit_model_validation", "fit_model_stepwise_to_sls",
     "fit_model_save_column", "fit_model_edit_effects", "render_report_plots",
     "excel_import_source", "excel_import_preview", "excel_import_run",
-    "custom_design_spec", "custom_design_preview", "custom_design_evaluate", "custom_design_table", "custom_design_restore",
+    "custom_design_spec", "custom_design_preview", "custom_design_explore", "custom_design_evaluate", "custom_design_table", "custom_design_restore",
     "easy_doe_spec", "easy_doe_preview", "easy_doe_data", "easy_doe_set_cell", "easy_doe_set_design_cell",
     "easy_doe_analyze", "easy_doe_predict", "easy_doe_export", "easy_doe_simulate", "easy_doe_random_coefficients",
     "easy_doe_load_responses", "easy_doe_definition_save", "easy_doe_definition_load", "easy_doe_load_design",

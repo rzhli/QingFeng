@@ -1514,6 +1514,11 @@ end
 function _doe_term(part)
     lists = _cargs(part)
     isempty(lists) && throw(_unsupported("DOE", part))
+    if length(lists) == 1 && _chead(only(lists)) === :scheffecubic
+        pair = _cargs(only(lists))
+        length(pair) == 2 || throw(_unsupported("DOE", part))
+        return QFStats.scheffe_cubic(_int(pair[1]), _int(pair[2]))
+    end
     fs = Int[]
     ps = Int[]
     for l in lists
@@ -1583,13 +1588,10 @@ function _cmd_doe(env::ScriptEnv, raw)
             opts[:runs] = _int(_cargs(part)[1])
         elseif h === :optimalitycriterion
             v = normalize_name(String(_cargs(part)[1]))
-            v === normalize_name("Make D-Optimal Design") && (opts[:criterion] = :d)
-            v === normalize_name("Make I-Optimal Design") && (opts[:criterion] = :i)
-            v === normalize_name("Make Bayesian D-Optimal Design") && (opts[:criterion] = :bayesian_d)
-            v === normalize_name("Make Bayesian I-Optimal Design") && (opts[:criterion] = :bayesian_i)
-            (v === normalize_name("Make D-Optimal Design") || v === normalize_name("Make I-Optimal Design") ||
-             v === normalize_name("Make Bayesian D-Optimal Design") || v === normalize_name("Make Bayesian I-Optimal Design")) ||
-                throw(_unsupported("DOE", part))
+            criteria = Dict(normalize_name("Make $label-Optimal Design") => criterion for (label, criterion) in
+                ("D" => :d, "I" => :i, "A" => :a, "Alias" => :alias, "Bayesian D" => :bayesian_d, "Bayesian I" => :bayesian_i))
+            haskey(criteria, v) || throw(_unsupported("DOE", part))
+            opts[:criterion] = criteria[v]
         elseif h === :showblockingoptions
             all(a -> a isa Real && a == 0, _cargs(part)) || throw(_unsupported("DOE", part))
         elseif h === :numberofextraruns

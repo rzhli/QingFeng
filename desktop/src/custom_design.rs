@@ -4,6 +4,8 @@ use crate::i18n::t;
 use crate::{native, payload::Value};
 use eframe::egui::{self, Color32, RichText, Ui};
 use std::collections::HashSet;
+#[path = "design_explorer.rs"]
+mod explorer;
 #[path = "custom_design_options.rs"]
 mod options;
 use options::LinearConstraint;
@@ -129,6 +131,7 @@ pub struct CustomDesign {
     terms: Vec<Vec<u8>>,
     term_estimability: Vec<String>,
     aliases: Vec<Vec<u8>>,
+    manual_aliases: bool,
     term_selection: HashSet<usize>,
     alias_selection: HashSet<usize>,
     pub stage: usize,
@@ -139,6 +142,11 @@ pub struct CustomDesign {
     run_choice: String,
     center_points: usize,
     replicates: usize,
+    random_blocks: bool,
+    block_size: usize,
+    script_enabled: bool,
+    disallowed_script: String,
+    explorer: Option<explorer::DesignExplorer>,
     linear_enabled: bool,
     linear_constraints: Vec<LinearConstraint>,
     disallowed_enabled: bool,
@@ -178,6 +186,7 @@ impl Default for CustomDesign {
             terms: vec![],
             term_estimability: vec![],
             aliases: vec![],
+            manual_aliases: false,
             term_selection: HashSet::new(),
             alias_selection: HashSet::new(),
             stage: 0,
@@ -188,6 +197,11 @@ impl Default for CustomDesign {
             run_choice: "recommended".into(),
             center_points: 0,
             replicates: 0,
+            random_blocks: false,
+            block_size: 2,
+            script_enabled: false,
+            disallowed_script: String::new(),
+            explorer: None,
             linear_enabled: false,
             linear_constraints: vec![],
             disallowed_enabled: false,
@@ -265,7 +279,9 @@ fn section(ui: &mut Ui, id: &str, title: &str, open: bool, content: impl FnOnce(
         let width = match id {
             "responses" => 1000.0,
             "factors" => 780.0,
-            "model" | "aliases" => 720.0,
+            "model" | "aliases" => 590.0,
+            "constraints" | "make_design" | "explorer_link" => 420.0,
+            "explorer_options" => 840.0,
             _ => 700.0,
         };
         ui.set_max_width(width);
@@ -309,12 +325,18 @@ impl CustomDesign {
     }
     pub fn request(&self, op: &str) -> Value {
         let mut request = native!({"op":op,"responses":self.responses.iter().map(Response::value).collect::<Vec<_>>(),
-            "factors":self.factors.iter().map(Factor::value).collect::<Vec<_>>(),"terms":self.terms,"alias_terms":self.aliases,
+            "factors":self.factors.iter().map(Factor::value).collect::<Vec<_>>(),"terms":self.terms.iter().map(|term| term_value(term)).collect::<Vec<_>>(),"alias_terms":self.aliases,
             "runs":self.runs,"criterion":self.criterion,"starts":self.starts,"seed":self.seed,
             "coefficient":self.coefficient,"rmse":self.rmse,"alpha":self.alpha,
             "run_choice":self.run_choice,"center_points":self.center_points,"replicates":self.replicates,
             "linear_constraints":if self.linear_enabled {self.linear_constraints.iter().map(LinearConstraint::value).collect::<Vec<_>>()} else {vec![]},
             "disallowed_combinations":if self.disallowed_enabled {self.disallowed.iter().map(|row|native!({"levels":row.iter().map(|v|if v.trim().is_empty(){Value::Null}else{Value::String(v.clone())}).collect::<Vec<_>>()})).collect::<Vec<_>>()}else{vec![]}});
+        if self.script_enabled {
+            request["disallowed_script"] = native!(self.disallowed_script);
+        }
+        if self.random_blocks {
+            request["random_block_size"] = native!(self.block_size);
+        }
         if self.term_estimability.len() == self.terms.len()
             && self.term_estimability.iter().any(|e| e == "if_possible")
         {
@@ -360,7 +382,12 @@ impl CustomDesign {
                 _ => self.runs.max(self.minimum_runs),
             };
             self.stage = 1;
+        } else if op == "custom_design_explore" {
+            if let Some(explorer) = &mut self.explorer {
+                explorer.receive(data);
+            }
         } else if matches!(op, "custom_design_preview" | "custom_design_evaluate") {
+            self.explorer = None;
             self.receive_evaluation(&data);
             self.preview = Some(data);
             self.stage = 2;
@@ -426,12 +453,36 @@ impl CustomDesign {
         }
         terms
     }
+    fn refresh_aliases(&mut self) {
+        if !self.manual_aliases {
+            self.aliases = interaction_terms(self.factors.len(), 2)
+                .into_iter()
+                .filter(|term| valid_term(&self.factors, term) && !self.terms.contains(term))
+                .collect();
+            self.alias_selection.clear();
+        }
+    }
     pub fn show(&mut self, ui: &mut Ui, busy: bool) -> Option<Value> {
         let mut action = None;
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+        ui.spacing_mut().button_padding = egui::vec2(4.0, 1.0);
+        ui.spacing_mut().interact_size.y = 19.0;
         ui.horizontal(|ui| {
             ui.menu_button(
                 RichText::new("▼").color(Color32::from_rgb(185, 40, 40)),
                 |ui| {
+                    ui.add_enabled_ui(!busy && self.stage == 1, |ui| {
+                        ui.label(t("Optimality Criterion", "最优性准则"));
+                        explorer::criterion_ui(ui, &mut self.criterion);
+                        ui.horizontal(|ui| {
+                            ui.label(t("Number of Starts", "起始次数"));
+                            ui.add(egui::DragValue::new(&mut self.starts).range(1..=50));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(t("Random Seed", "随机种子"));
+                            ui.add(egui::DragValue::new(&mut self.seed).range(0..=i32::MAX as u64));
+                        });
+                    });
                     if ui.button(t("Start Over", "重新开始")).clicked() && !busy {
                         *self = Self::default();
                         ui.close();
@@ -457,13 +508,13 @@ impl CustomDesign {
                         ui.set_max_width(700.0);
                         ui.visuals_mut().collapsing_header_frame = true;
                         let mut header = egui::CollapsingHeader::new(
-                            RichText::new(t("Covariates / Candidate Runs", "协变量/候选试验"))
+                            RichText::new(t("Covariate/Candidate Runs", "协变量/候选试验"))
                                 .strong()
                                 .size(15.0),
                         )
                         .id_salt("covariates")
                         .show_background(true)
-                        .default_open(false);
+                        .default_open(true);
                         if self.covariates_open {
                             header = header.open(Some(true));
                             self.covariates_open = false;
@@ -476,6 +527,8 @@ impl CustomDesign {
                                     }
                                     if !self.covariate_source.is_empty() {
                                         ui.weak(format!("{}: {}", t("Source", "来源"), self.covariate_source));
+                                    } else {
+                                        ui.add_sized([345.0, 32.0], egui::Label::new(t("Load a set of candidate runs for covariates from the current table.", "从当前表中加载一组协变量候选试验。" )).wrap());
                                     }
                                 });
                                 if !self.covariates.is_empty() {
@@ -508,8 +561,6 @@ impl CustomDesign {
                                             self.factors_added(old_count);
                                         }
                                     }
-                                } else {
-                                    ui.weak(t("Load candidate covariate factors from the active data table.", "从当前活动数据表加载候选协变量因子。"));
                                 }
                             });
                         });
@@ -525,40 +576,45 @@ impl CustomDesign {
                             } else if self.term_estimability.len() != self.terms.len() {
                                 self.term_estimability.resize(self.terms.len(), "necessary".into());
                             }
+                            self.refresh_aliases();
                             self.preview=None;
                             self.term_selection.clear(); self.alias_selection.clear();
                             action=Some(self.request("custom_design_spec"));
                         }
                     });
                 } else {
-                    section(ui,"constraints",t("Define Factor Constraints","定义因子约束"),false,|ui| {
+                    section(ui,"constraints",t("Define Factor Constraints","定义因子约束"),true,|ui| {
                         ui.add_enabled_ui(self.stage==1,|ui|self.constraints_ui(ui));
                     });
                     let mut model_changed=false;
                     section(ui,"model",t("Model","模型"),true,|ui| {
                         ui.add_enabled_ui(self.stage==1,|ui|model_changed|=terms_ui(ui,&self.factors,&mut self.terms,Some(&mut self.term_estimability),&mut self.term_selection,false));
                     });
+                    if model_changed { self.refresh_aliases(); }
                     section(ui,"aliases",t("Alias Terms","别名项"),false,|ui| {
-                        ui.add_enabled_ui(self.stage==1,|ui|model_changed|=terms_ui(ui,&self.factors,&mut self.aliases,None,&mut self.alias_selection,true));
+                        ui.add_enabled_ui(self.stage==1,|ui| {
+                            if terms_ui(ui,&self.factors,&mut self.aliases,None,&mut self.alias_selection,true) {
+                                self.manual_aliases = true;
+                                model_changed = true;
+                            }
+                        });
                     });
                     if model_changed {
                         self.coefficients.clear(); self.profile_values.clear(); self.simulation_coefficients.clear();
                         action=Some(self.request("custom_design_spec"));
                     }
                     if self.stage==1 {
-                        section(ui,"make_design",t("Make Design","生成设计"),true,|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(t("Optimality Criterion","最优性准则"));
-                                egui::ComboBox::from_id_salt("criterion").selected_text(if self.criterion=="d" {"D-optimal"}else{"I-optimal"}).show_ui(ui,|ui| {
-                                    ui.selectable_value(&mut self.criterion,"d".into(),t("D-optimal","D 最优"));
-                                    ui.selectable_value(&mut self.criterion,"i".into(),t("I-optimal","I 最优"));
-                                });
-                            });
-                            ui.horizontal(|ui| {ui.label(t("Number of Starts","起始次数"));ui.add(egui::DragValue::new(&mut self.starts).range(1..=50));ui.label(t("Random Seed","随机种子"));ui.add(egui::DragValue::new(&mut self.seed).range(0..=i32::MAX as u64));});
+                        section(ui,"make_design",t("Design Generation","设计生成"),true,|ui| {
                             self.run_options_ui(ui);
                             if ui.button(t("Make Design","生成设计")).clicked() {action=Some(self.request("custom_design_preview"));}
+                            section(ui,"explorer_link",t("Design Explorer","设计探索器"),false,|ui| {
+                                ui.label(t("Using the current factors and model, explore different design choices to help choose a design.", "使用当前因子和模型探索不同的设计选项，帮助选择设计。"));
+                                if ui.button(t("Design Explorer", "设计探索器")).clicked() {
+                                    self.explorer = Some(explorer::DesignExplorer::new(self));
+                                }
+                            });
                         });
-                        if ui.button(t("Back","后退")).clicked() { self.stage=0; self.profile_values.clear(); }
+                        if ui.button(t("Back","后退")).clicked() { self.stage=0; self.explorer=None; self.profile_values.clear(); }
                     } else {
                         if let Some(preview)=&self.preview {
                             section(ui,"design",t("Design","设计"),true,|ui|preview_table(ui,preview));
@@ -795,9 +851,13 @@ impl CustomDesign {
         box_frame().show(ui, |ui| {
             ui.set_min_height(105.0);
             ui.set_min_width(720.0);
+            egui::ScrollArea::both()
+                .id_salt("factor_rows")
+                .max_height(if screening { 230.0 } else { 136.0 })
+                .show(ui, |ui| {
             egui::Grid::new("factor_grid")
                 .spacing([5.0, 2.0])
-                .striped(true)
+                .striped(false)
                 .show(ui, |ui| {
                     for (label, width) in [
                         "",
@@ -885,15 +945,19 @@ impl CustomDesign {
                         ui.end_row();
                     }
                 });
+            });
         });
         if role_changed {
             self.terms.clear();
             self.term_estimability.clear();
             self.aliases.clear();
+            self.manual_aliases = false;
             self.linear_constraints.clear();
             self.disallowed.clear();
             self.linear_enabled = false;
             self.disallowed_enabled = false;
+            self.script_enabled = false;
+            self.disallowed_script.clear();
             self.coefficients.clear();
             self.profile_values.clear();
             self.simulation_coefficients.clear();
@@ -910,6 +974,34 @@ fn estimability_label(key: &str) -> &'static str {
         t("Necessary", "必需")
     }
 }
+const SCHEFFE: u8 = 5;
+
+fn term_value(term: &[u8]) -> Value {
+    if term.contains(&SCHEFFE) {
+        let pair = term.iter().enumerate().filter_map(|(index, power)| {
+            (*power == SCHEFFE).then_some(index + 1)
+        }).collect::<Vec<_>>();
+        native!({"scheffe":pair})
+    } else {
+        native!(term)
+    }
+}
+
+fn term_label(factors: &[Factor], term: &[u8]) -> String {
+    let parts: Vec<_> = term.iter().zip(factors).filter_map(|(&power, factor)| match power {
+        0 => None,
+        1 | SCHEFFE => Some(factor.name.clone()),
+        _ => Some(format!("{}^{power}", factor.name)),
+    }).collect();
+    if parts.is_empty() {
+        t("Intercept", "截距").into()
+    } else if term.contains(&SCHEFFE) && parts.len() == 2 {
+        format!("{0}*{1}*({0}-{1})", parts[0], parts[1])
+    } else {
+        parts.join("*")
+    }
+}
+
 fn terms_ui(
     ui: &mut Ui,
     factors: &[Factor],
@@ -943,9 +1035,10 @@ fn terms_ui(
         }
         ui.menu_button(t("Interactions", "交互作用"), |ui| {
             for (order, label) in [
-                (2, t("2nd Order", "二阶")),
-                (3, t("3rd Order", "三阶")),
-                (4, t("4th Order", "四阶")),
+                (2, t("2nd", "二阶")),
+                (3, t("3rd", "三阶")),
+                (4, t("4th", "四阶")),
+                (5, t("5th", "五阶")),
             ] {
                 if ui
                     .add_enabled(k >= order, egui::Button::new(label))
@@ -956,7 +1049,7 @@ fn terms_ui(
                 }
             }
         });
-        if ui.button("RSM").clicked() {
+        if !has_mixture && !alias && ui.button("RSM").clicked() {
             if !alias && !has_mixture {
                 additions.push(vec![0; k]);
             }
@@ -1005,6 +1098,20 @@ fn terms_ui(
                 }
             }
         });
+        if has_mixture && !alias && ui.button(t("Scheffe Cubic", "Scheffe 三次项")).clicked() {
+            let mixture: Vec<_> = (0..k).filter(|&index| {
+                factors[index].kind == "mixture"
+                    && (selected.is_empty() || selected.iter().any(|row| terms[*row][index] > 0))
+            }).collect();
+            for (position, &first) in mixture.iter().enumerate() {
+                for &second in &mixture[position + 1..] {
+                    let mut term = vec![0; k];
+                    term[first] = SCHEFFE;
+                    term[second] = SCHEFFE;
+                    additions.push(term);
+                }
+            }
+        }
         if ui
             .add_enabled(
                 !selected.is_empty(),
@@ -1044,9 +1151,15 @@ fn terms_ui(
         }
     }
     box_frame().show(ui, |ui| {
-        ui.set_min_height(105.0);
+        ui.set_width(520.0);
+        egui::ScrollArea::both()
+            .id_salt(if alias { "alias_rows" } else { "model_rows" })
+            .max_height(176.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         egui::Grid::new(if alias { "alias_terms" } else { "model_terms" })
-            .min_col_width(230.0)
+            .min_col_width(246.0)
+            .spacing([5.0, 1.0])
             .show(ui, |ui| {
                 ui.label(t("Name", "名称"));
                 if !alias {
@@ -1055,22 +1168,7 @@ fn terms_ui(
                 ui.end_row();
                 for (i, term) in terms.iter().enumerate() {
                     let is_intercept = term.iter().all(|&p| p == 0);
-                    let label = if is_intercept {
-                        t("Intercept", "截距").into()
-                    } else {
-                        term.iter()
-                            .enumerate()
-                            .filter(|(_, p)| **p > 0)
-                            .map(|(j, p)| {
-                                if *p == 1 {
-                                    factors[j].name.clone()
-                                } else {
-                                    format!("{}^{p}", factors[j].name)
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" * ")
-                    };
+                    let label = term_label(factors, term);
                     if ui.selectable_label(selected.contains(&i), label).clicked() {
                         if !selected.remove(&i) {
                             selected.insert(i);
@@ -1112,10 +1210,18 @@ fn terms_ui(
                     ui.end_row();
                 }
             });
+        });
     });
     changed
 }
 fn valid_term(factors: &[Factor], term: &[u8]) -> bool {
+    if term.contains(&SCHEFFE) {
+        return term.len() == factors.len()
+            && term.iter().filter(|&&power| power == SCHEFFE).count() == 2
+            && term.iter().zip(factors).all(|(&power, factor)| {
+                power == 0 || (power == SCHEFFE && factor.kind == "mixture")
+            });
+    }
     term.len() == factors.len()
         && term.iter().zip(factors).all(|(p, f)| {
             *p <= 4 && (!f.is_passive() || *p == 0) && (f.kind == "continuous" || *p <= 1)

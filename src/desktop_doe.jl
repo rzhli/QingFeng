@@ -112,12 +112,24 @@ function _desktop_design_spec(request)
     end
     names = vcat([f.name for f in factors], [r.name for r in responses])
     allunique(names) || throw(ArgumentError("Factor and response names must be unique."))
+    block_size = _desktop_integer(request, "random_block_size"; default = 0, min = 0, max = 2000)
+    block_size == 1 && throw(ArgumentError("Random blocks need at least two runs per block."))
+    block_size > 0 && "Random Block" in names && throw(ArgumentError("Random Block is a reserved output column name."))
     any(n -> n in ("Pattern", "Run Order"), names) && throw(ArgumentError("Pattern and Run Order are reserved output column names."))
     function terms_from(key, fallback)
         rawterms = get(request, key, fallback)
         rawterms isa AbstractVector && length(rawterms) <= 100 || throw(ArgumentError("$key must contain at most 100 terms."))
         parsed_terms = QFStats.ModelTerm[]
         for raw in rawterms
+            if raw isa AbstractDict && haskey(raw, "scheffe")
+                pair = raw["scheffe"]
+                pair isa AbstractVector && length(pair) == 2 &&
+                    all(index -> index isa Integer && !(index isa Bool) && index in mix_idx, pair) && pair[1] < pair[2] ||
+                    throw(ArgumentError("Scheffe Cubic requires an ordered pair of different mixture factors."))
+                any(term -> term.scheffe && term.factors == pair, parsed_terms) ||
+                    push!(parsed_terms, QFStats.scheffe_cubic(pair...))
+                continue
+            end
             raw isa AbstractVector && length(raw) == length(factors) || throw(ArgumentError("Each term must have one power per factor."))
             all(v -> v isa Integer && !(v isa Bool) && 0 <= v <= 4, raw) || throw(ArgumentError("Term powers must be integers from 0 to 4."))
             idx = findall(>(0), raw)
@@ -126,7 +138,7 @@ function _desktop_design_spec(request)
                 factors[i].kind == :continuous || raw[i] == 1 || throw(ArgumentError("Only continuous factors support polynomial powers."))
             end
             term = isempty(idx) ? QFStats.intercept_term() : QFStats.ModelTerm(idx, Int.(raw[idx]))
-            any(t -> t.factors == term.factors && t.powers == term.powers, parsed_terms) || push!(parsed_terms, term)
+            any(t -> !t.scheffe && t.factors == term.factors && t.powers == term.powers, parsed_terms) || push!(parsed_terms, term)
         end
         return parsed_terms
     end
@@ -172,7 +184,7 @@ function _desktop_design_spec(request)
     end
     min_runs <= 2000 || throw(ArgumentError("Model requires more than 2000 runs."))
     total_params_est = _count_parameters(factors, all_terms, max(min_runs, 1))
-    rec_runs = max(total_params_est + 2, 2 * max(1, length(active_idx)) + 2)
+    rec_runs = has_mixture ? 2 * cld(total_params_est + 2, 2) : max(total_params_est + 2, 2 * max(1, length(active_idx)) + 2)
     block_factors = [f for f in factors if f.kind === :blocking]
     if length(block_factors) == 1 && block_factors[1].block_size > 1
         bs = block_factors[1].block_size
@@ -183,13 +195,47 @@ function _desktop_design_spec(request)
     end
     parameters = _count_parameters(factors, all_terms, min_runs)
     parameters <= 100 || throw(ArgumentError("This desktop builder currently supports at most 100 model parameters."))
-    return (; factors, responses, terms, possible_terms, all_terms, aliases, parameters, min_runs, rec_runs, has_mixture, mix_idx)
+    return (; factors, responses, terms, possible_terms, all_terms, aliases, parameters, min_runs, rec_runs, has_mixture, mix_idx, block_size)
+end
+
+function _desktop_disallowed_predicate(source, factors)
+    length(source) <= 4096 || throw(ArgumentError("The disallowed expression is too long."))
+    allowed = (:and, :or, :not, :equal, :notequal, :less, :greater, :lessorequal, :greaterorequal,
+        :add, :subtract, :minus, :multiply, :divide, :power, :abs)
+    columns = Dict{Symbol,Int}()
+    function bind(node)
+        node isa Union{Float64,AbstractString} && return node
+        node isa Expr || throw(ArgumentError("Reference a factor with :Name."))
+        if node.head === :col
+            name = only(node.args)
+            index = findfirst(factor -> factor.name == name, factors)
+            index !== nothing && factors[index].kind in (:continuous, :mixture, :discrete_numeric, :categorical) ||
+                throw(ArgumentError("Unknown or unsupported factor :$name."))
+            columns[Symbol(name)] = index
+            return Symbol(name)
+        end
+        node.head === :call && node.args[1] in allowed || throw(ArgumentError("Use only comparisons, arithmetic, Abs, &, | and ! in a disallowed expression."))
+        return Expr(:call, node.args[1], map(bind, node.args[2:end])...)
+    end
+    expression = bind(QFData.parse_formula(source))
+    isempty(columns) && throw(ArgumentError("A disallowed expression must reference a factor."))
+    environment = QFData.FormulaEnv(DataTable("Candidate"))
+    return function (row)
+        for (name, index) in columns
+            environment.scopes[1][name] = QFStats._natural(factors[index], row[index])
+        end
+        value = QFData.evaluate(expression, environment)
+        value isa Real && isfinite(value) || throw(ArgumentError("The disallowed expression must yield a finite numeric condition."))
+        return !iszero(value)
+    end
 end
 
 # Constraints are expressed in natural factor units; only the model matrix is
 # coded. A null in a forbidden combination means any setting of that factor.
 function _desktop_design_constraints(request, factors)
     k = length(factors)
+    predicate = haskey(request, "disallowed_script") ?
+        _desktop_disallowed_predicate(_desktop_string(request, "disallowed_script"), factors) : nothing
     rawlinear = get(request, "linear_constraints", Any[])
     rawlinear isa AbstractVector && length(rawlinear) <= 50 || throw(ArgumentError("Specify at most 50 linear constraints."))
     linear = Any[]
@@ -259,6 +305,7 @@ function _desktop_design_constraints(request, factors)
             all(i -> factors[i].low - 1e-8 <= row[i] <= factors[i].high + 1e-8, mix_idx) || return false
         end
         all(c -> total(c, row) <= c.bound + c.tolerance, linear) || return false
+        predicate !== nothing && predicate(row) && return false
         return !any(settings -> all(settings[i] === nothing || isapprox(row[i], settings[i]; atol = 1e-10, rtol = 0) for i in 1:k), forbidden)
     end
     # Adding the intersections with linear boundaries lets the optimizer choose
@@ -277,7 +324,7 @@ function _desktop_design_constraints(request, factors)
         lo = clamp(lo, -1.0, 1.0); hi = clamp(hi, -1.0, 1.0)
         return unique(vcat(row[i], lo, hi, (lo + hi) / 2, [v for v in defaults if lo <= v <= hi]))
     end
-    return (; active = !isempty(linear) || !isempty(forbidden), linear, forbidden, feasible, coordinate_candidates)
+    return (; active = !isempty(linear) || !isempty(forbidden) || predicate !== nothing, linear, forbidden, feasible, coordinate_candidates)
 end
 
 function _desktop_constrained_region(factors, constraints)
@@ -471,7 +518,31 @@ function _desktop_design_simulate!(table, rows, saved, request)
         "simulated_responses" => [r.name for r in res.responses])
 end
 
+function _desktop_design_explore(request)
+    choices = get(request, "choices", nothing)
+    choices isa AbstractVector && 1 <= length(choices) <= 32 || throw(ArgumentError("Explore between 1 and 32 designs at a time."))
+    base = Dict{String,Any}(key => value for (key, value) in request if key ∉ ("choices", "coefficients", "profile_values"))
+    base["op"] = "custom_design_preview"
+    base["run_choice"] = "user"
+    results = map(choices) do choice
+        choice isa AbstractDict && all(key -> key in ("criterion", "runs", "center_points", "replicates", "starts"), keys(choice)) ||
+            throw(ArgumentError("Invalid Design Explorer options."))
+        result = Dict{String,Any}("choice" => choice)
+        try
+            preview = _desktop_custom_design(merge(base, choice), "custom_design_preview"; state = Ref{Any}(nothing), idref = Ref(0))
+            result["diagnostics"] = preview["diagnostics"]
+            result["runs"] = preview["runs"]
+        catch error
+            error isa ArgumentError || rethrow()
+            result["error"] = sprint(showerror, error)
+        end
+        return result
+    end
+    return Dict("results" => results)
+end
+
 function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idref = _DESKTOP_DESIGN_ID)
+    operation == "custom_design_explore" && return _desktop_design_explore(request)
     if operation == "custom_design_table"
         id = _desktop_integer(request, "preview_id"; min = 1)
         saved = state[]
@@ -480,9 +551,13 @@ function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idr
         save_x = _desktop_boolean(request, "save_x"; default = false)
         include_order = _desktop_boolean(request, "include_order"; default = false)
         res = saved.result
-        rows, patterns = QFStats._run_order!(res.rows, res.patterns, order, saved.seed)
+        permutation = QFStats._run_permutation(res.rows, order, saved.seed)
+        rows, patterns = res.rows[permutation], res.patterns[permutation]
         script = replace(res.script, "Set Run Order(Keep the Same)" => "Set Run Order($(QFStats._order_name(order)))")
         table = QFStats._design_table(res.table.name, res.factors, res.responses, rows, patterns, script, res.model_script)
+        if haskey(res.info, :random_blocks)
+            add_column!(table, Column("Random Block", res.info[:random_blocks][permutation]; modeling_type = :Nominal))
+        end
         # Kernel responses use NaN for unspecified limits; native metadata is
         # strict JSON. Preserve absence as null so the generated table saves.
         for response in table.metadata["doe"]["responses"], key in ("lower", "upper", "importance")
@@ -550,6 +625,8 @@ function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idr
     criterion = Symbol(_desktop_string(request, "criterion"; default = "d"))
     actual_req_params = _count_parameters(spec.factors, spec.terms, runs + center_points)
     actual_params = _count_parameters(spec.factors, spec.all_terms, runs + center_points)
+    _count_parameters(spec.factors, spec.aliases, runs + center_points) <= 512 ||
+        throw(ArgumentError("Reduce the alias terms to at most 512 expanded columns."))
     runs + center_points >= actual_req_params || throw(ArgumentError("runs ($(runs + center_points)) must be at least the number of necessary model parameters ($actual_req_params)."))
     coefficient = _doe_number(request, "coefficient"; default = 1)
     rawcoefficients = get(request, "coefficients", nothing)
@@ -576,7 +653,12 @@ function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idr
             region_rows = region === nothing ? nothing : region.rows,
             feasible = has_feasible ? constraints.feasible : nothing,
             coordinate_candidates = constraints.active ? constraints.coordinate_candidates : nothing)
-        _desktop_design_extend(base, runs, center_points, replicates, region)
+        extended = _desktop_design_extend(base, runs, center_points, replicates, region)
+        if spec.block_size > 0
+            indices = QFStats.Random.randperm(QFStats.Random.MersenneTwister(seed), length(extended.rows))
+            extended.info[:random_blocks] = cld.(indices, spec.block_size)
+        end
+        extended
     end
     eval_terms = vcat(res.terms, get(res.info, :possible_terms, QFStats.ModelTerm[]))
     X, _ = QFStats.model_matrix(res.rows, res.factors, eval_terms)
@@ -600,6 +682,12 @@ function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idr
     saved_request = merge(request, Dict{String,Any}("coefficients" => copy(coefficients)))
     state[] = (id = idref[], result = res, seed, seconds, request = deepcopy(saved_request))
     preview = _desktop_design_preview(res, idref[], seconds, ev, variance)
+    if haskey(res.info, :random_blocks)
+        push!(preview["columns"], "Random Block")
+        for (row, block) in zip(preview["rows"], res.info[:random_blocks])
+            push!(row, string(block))
+        end
+    end
     preview["coefficients"] = coefficients
     preview["expected_responses"] = expected_responses
     return preview
@@ -623,6 +711,7 @@ function _desktop_design_preview(res, id, seconds, ev, variance)
         "rows" => [[fmt_cell(f, row[j]) for (j,f) in enumerate(res.factors)] for row in res.rows],
         "diagnostics" => Dict("d_efficiency" => ev.d_efficiency, "a_efficiency" => ev.a_efficiency,
             "g_efficiency" => ev.g_efficiency, "average_variance" => variance["average"],
+            "alias_norm" => sqrt(sum(abs2, ev.alias_matrix)),
             "seconds" => seconds),
         "variance_profiles" => variance["profiles"], "fds" => variance["fds"],
         "profile_values" => variance["profile_values"], "profile_variance" => variance["profile_variance"],

@@ -7,6 +7,45 @@ constraint(coefficients, relation, bound) = Dict("coefficients" => coefficients,
 forbid(levels) = Dict("levels" => levels)
 
 withenv("XDG_CONFIG_HOME" => mktempdir()) do
+    @testset "Design Explorer isolates comparison runs from the active preview" begin
+        factors = [continuous("Speed", 0, 10), continuous("Time", 0, 10)]
+        current = custom_dispatch("custom_design_preview"; factors, runs = 6, starts = 1,
+            random_block_size = 2, disallowed_script = ":Speed > 7")
+        @test current["ok"]
+        saved = QingFeng._DESKTOP_DESIGN[]
+        saved_id = QingFeng._DESKTOP_DESIGN_ID[]
+        choices = [Dict{String,Any}("criterion" => criterion, "runs" => 8, "starts" => 2,
+            "center_points" => 0, "replicates" => 0) for criterion in ("d", "i", "a", "alias")]
+        push!(choices, Dict("runs" => 1))
+        comparison = custom_dispatch("custom_design_explore"; factors, alias_terms = [[1, 1]], choices, seed = 42)
+        @test comparison["ok"]
+        results = comparison["data"]["results"]
+        @test length(results) == 5
+        @test all(result -> result["runs"] == 8 && isfinite(result["diagnostics"]["alias_norm"]), results[1:4])
+        @test haskey(results[5], "error")
+        @test !custom_dispatch("custom_design_explore"; factors, choices = fill(choices[1], 33))["ok"]
+        @test !custom_dispatch("custom_design_preview"; factors, runs = 6, disallowed_script = "Random Uniform() > :Time")["ok"]
+        @test QingFeng._DESKTOP_DESIGN[] === saved && QingFeng._DESKTOP_DESIGN_ID[] == saved_id
+        rows = current["data"]["rows"]
+        @test all(row -> parse(Float64, row[1]) <= 7, rows)
+        @test sort(last.(rows)) == ["1", "1", "2", "2", "3", "3"]
+        @test custom_dispatch("custom_design_table"; preview_id = saved_id, run_order = "keep_the_same")["ok"]
+        @test QingFeng.SESSION[].table["Random Block"] == parse.(Int, last.(rows))
+    end
+
+    @testset "Mixture model run choices and Scheffe cubic" begin
+        factors = Any[Dict("name" => "Blend $index", "kind" => "mixture", "low" => 0, "high" => 1) for index in 1:4]
+        push!(factors, Dict("name" => "Group", "kind" => "categorical", "levels" => ["A", "B"]),
+            continuous("Speed", 0, 1), continuous("Time", 0, 1))
+        spec = custom_dispatch("custom_design_spec"; factors)
+        @test spec["data"]["minimum_runs"] == 7
+        @test spec["data"]["recommended_runs"] == 10
+        terms = Any[[1, 0], [0, 1], [1, 1], Dict("scheffe" => [1, 2])]
+        cubic = custom_dispatch("custom_design_spec"; factors = factors[1:2], terms)
+        @test cubic["data"]["parameters"] == 4
+        @test !custom_dispatch("custom_design_spec"; factors = factors[6:7], terms)["ok"]
+    end
+
     @testset "Natural-unit constraints and feasible-region evaluation" begin
         factors = [continuous("Temperature", 10, 20)]
         linear_constraints = [constraint(["1"], "ge", "15")]

@@ -1299,6 +1299,7 @@ impl Workbench {
                                 event.op.as_str(),
                                 "custom_design_spec"
                                     | "custom_design_preview"
+                                    | "custom_design_explore"
                                     | "custom_design_evaluate"
                             ) {
                                 self.custom_design.receive(&event.op, data);
@@ -6012,7 +6013,10 @@ impl Workbench {
             Tab::Data => self.submit(native!({"op":"close"})),
             Tab::Report => self.report_open = false,
             Tab::Script => self.script_open = false,
-            Tab::Design => self.design_open = false,
+            Tab::Design => {
+                self.design_open = false;
+                self.custom_design.close_explorer();
+            }
             Tab::EasyDoe => self.easy_doe_open = false,
             Tab::Augment => self.augment_open = false,
             Tab::Screening => self.screening_open = false,
@@ -6393,6 +6397,38 @@ impl Workbench {
     fn tool_viewports(&mut self, ctx: &egui::Context) {
         if cfg!(test) {
             return;
+        }
+        if self.design_open && self.custom_design.explorer_open() {
+            let id = egui::ViewportId::from_hash_of("design_explorer_report");
+            ctx.show_viewport_immediate(
+                id,
+                egui::ViewportBuilder::default()
+                    .with_icon(crate::icons::application_icon())
+                    .with_app_id("org.qingfeng.QingFeng")
+                    .with_title(t("Report: Design Explorer - QingFeng", "报表：设计探索器 - QingFeng"))
+                    .with_inner_size([825.0, 850.0])
+                    .with_min_inner_size([520.0, 420.0]),
+                |child, _class| {
+                    if child.input(|input| input.viewport().close_requested()) {
+                        self.custom_design.close_explorer();
+                        return;
+                    }
+                    egui::TopBottomPanel::top(egui::Id::new(("explorer_menus", id))).show(child, |ui| {
+                        self.menus(ui, child);
+                        self.toolbar(ui);
+                    });
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(Color32::from_gray(248)).inner_margin(8))
+                        .show(child, |ui| {
+                            if self.busy { ui.spinner(); }
+                            if !self.error.is_empty() { ui.colored_label(RED, &self.error); }
+                            let busy = self.busy || !self.online();
+                            if let Some(request) = self.custom_design.show_explorer(ui, busy) {
+                                self.submit(request);
+                            }
+                        });
+                },
+            );
         }
         // 1. Classical / Special Purpose DOE (incl. DOE - Full Factorial Design)
         if let Some(mut dialog) = self.classical_doe.take() {
@@ -6814,7 +6850,11 @@ impl eframe::App for Workbench {
                     .with_icon(crate::icons::application_icon())
                     .with_app_id("org.qingfeng.QingFeng")
                     .with_title(title)
-                    .with_inner_size(if view == Tab::EasyDoe { [1360.0, 1080.0] } else { [1120.0, 760.0] })
+                    .with_inner_size(match view {
+                        Tab::EasyDoe => [1360.0, 1080.0],
+                        Tab::Design => [830.0, 890.0],
+                        _ => [1120.0, 760.0],
+                    })
                     .with_min_inner_size([700.0, 450.0]),
                 |child, _class| {
                     if child.input(|i| i.viewport().close_requested()) {
