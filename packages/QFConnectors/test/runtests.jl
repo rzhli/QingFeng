@@ -8,6 +8,7 @@ import DBInterface
 import HDF5
 import Parquet2
 import ODBC
+import Postgres
 
 include("excel_import.jl")
 
@@ -141,12 +142,39 @@ include("excel_import.jl")
         @test isequal(collect(ct2.b), ["x", missing, "z"])
     end
 
+    @testset "database: PostgreSQL read timeout options" begin
+        params = QFConnectors._postgres_params
+        @test params("host=localhost").read_timeout === nothing
+        dsn = "host=localhost;read_timeout=30;connect_timeout=5;statement_timeout=20000"
+        @test params(dsn).read_timeout == 30
+        @test params(dsn; read_timeout = 0).read_timeout == 0
+        overridden = params(dsn; read_timeout = 45, password = "a;b'c")
+        @test overridden.read_timeout == 45
+        @test overridden.connect_timeout == 5
+        @test overridden.statement_timeout == 20000
+        @test overridden.password == "a;b'c"
+        withenv("PGDATABASE" => nothing) do
+            named = params("host=localhost"; user = "a'b", read_timeout = 10)
+            @test named.dbname == named.user == "a'b"
+        end
+        uri = "postgresql://reader@localhost/demo?read_timeout=25&sslmode=require"
+        @test params(uri).read_timeout == 25
+        override = params(uri; user = "writer", read_timeout = 7)
+        @test override.user == "writer" && override.dbname == "demo"
+        @test override.read_timeout == 7 && override.sslmode == "require"
+        for invalid in (-1, true, 1.5, "10", Int64(typemax(Int32)) + 1)
+            @test_throws ArgumentError db_connect(:postgres, dsn; read_timeout = invalid)
+        end
+        @test_throws ArgumentError db_connect(:odbc, "DSN=unused"; read_timeout = 5)
+    end
+
     @testset "database: postgres (guarded)" begin
         dsn = get(ENV, "QF_TEST_POSTGRES_DSN",
                   "host=127.0.0.1;port=5432;user=postgres;password=postgres;dbname=postgres;connect_timeout=3")
         conn = try
-            db_connect(:postgres, dsn)
+            db_connect(:postgres, dsn; read_timeout = 15)
         catch e
+            haskey(ENV, "QF_TEST_POSTGRES_DSN") && rethrow()
             @info "postgres not reachable, skipping database tests" ex = first(sprint(showerror, e), 120)
             nothing
         end
@@ -168,6 +196,20 @@ include("excel_import.jl")
                 false
             end
             db_close(conn)
+        end
+
+        timed = db_connect(:postgres, dsn; read_timeout = 1)
+        try
+            err = try
+                db_readtable(timed, "SELECT 1 AS value FROM pg_sleep(3)")
+                nothing
+            catch ex
+                ex
+            end
+            @test err isa Postgres.Error && err.code == "08006"
+            @test !isopen(timed)
+        finally
+            db_close(timed)
         end
     end
 

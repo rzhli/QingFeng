@@ -204,8 +204,14 @@ function _desktop_db_connector(request::AbstractDict, operation::String)
     spec = _desktop_string(request, "spec")
     user = strip(_desktop_string(request, "user"; default = "", empty = true))
     password = _desktop_string(request, "password"; default = "", empty = true)
-    u = isempty(user) ? nothing : user
-    p = isempty(password) ? nothing : password
+    read_timeout = if haskey(request, "read_timeout")
+        driver == "postgres" || throw(ArgumentError("read_timeout is only supported for PostgreSQL."))
+        _desktop_integer(request, "read_timeout")
+    end
+    connect_db() = _optional_call(:QFConnectors, :db_connect, Symbol(driver), spec;
+                                  user = isempty(user) ? nothing : user,
+                                  password = isempty(password) ? nothing : password,
+                                  read_timeout)
 
     if operation == "db_conn_tables"
         if driver == "sqlite"
@@ -213,7 +219,7 @@ function _desktop_db_connector(request::AbstractDict, operation::String)
             isfile(path) || throw(ArgumentError("SQLite database file not found: $path"))
             return Dict{String,Any}("tables" => _optional_call(:QFConnectors, :list_sqlite_tables, path))
         else
-            conn = _optional_call(:QFConnectors, :db_connect, Symbol(driver), spec; user = u, password = p)
+            conn = connect_db()
             try
                 return Dict{String,Any}("tables" => _optional_call(:QFConnectors, :db_tables, conn))
             finally
@@ -232,7 +238,7 @@ function _desktop_db_connector(request::AbstractDict, operation::String)
             query = !isempty(sql) ? sql :
                     (!isempty(table_name) ? "SELECT * FROM $(table_name)" :
                      throw(ArgumentError("Specify a table name or SQL query.")))
-            conn = _optional_call(:QFConnectors, :db_connect, Symbol(driver), spec; user = u, password = p)
+            conn = connect_db()
             try
                 _optional_call(:QFConnectors, :db_readtable, conn, query;
                                name = isempty(table_name) ? "Query" : table_name)
@@ -253,9 +259,9 @@ function _desktop_db_connector(request::AbstractDict, operation::String)
             _optional_call(:QFConnectors, :write_sqlite, dt, path; table = table_name)
             return Dict{String,Any}("path" => path, "table" => table_name, "rows" => n_rows(dt))
         else
-            conn = _optional_call(:QFConnectors, :db_connect, Symbol(driver), spec; user = u, password = p)
+            conn = connect_db()
             try
-                _optional_call(:QFConnectors, :db_write_table, conn, table_name, dt)
+                _optional_call(:QFConnectors, :db_write_table, conn, dt, table_name)
             finally
                 _optional_call(:QFConnectors, :db_close, conn)
             end

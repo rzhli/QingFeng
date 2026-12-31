@@ -78,6 +78,8 @@ pub struct DocDialog {
     pub db_spec: String,
     pub db_user: String,
     pub db_password: String,
+    db_override_timeout: bool,
+    db_read_timeout: i32,
     pub db_tables: Vec<String>,
     pub db_table: String,
     pub db_sql: String,
@@ -135,6 +137,8 @@ impl DocDialog {
             db_spec: String::new(),
             db_user: String::new(),
             db_password: String::new(),
+            db_override_timeout: false,
+            db_read_timeout: 60,
             db_tables: Vec::new(),
             db_table: active_table_name.into(),
             db_sql: String::new(),
@@ -317,6 +321,27 @@ impl DocDialog {
     pub fn fail(&mut self, error: &str) {
         self.pending = false;
         self.error = error.into();
+    }
+
+    fn database_request(&mut self, op: &str) -> Value {
+        let mut request = native!({"op": op, "driver": self.db_driver, "spec": self.db_spec});
+        if self.db_driver != "sqlite" {
+            request["user"] = native!(self.db_user);
+            request["password"] = native!(self.db_password);
+        }
+        if self.db_driver == "postgres" && self.db_override_timeout {
+            request["read_timeout"] = native!(self.db_read_timeout);
+        }
+        if op != "db_conn_tables" {
+            request["table"] = native!(self.db_table);
+        }
+        if op == "db_conn_open" && self.db_driver != "sqlite" {
+            request["sql"] = native!(self.db_sql);
+        }
+        self.pending = true;
+        self.error.clear();
+        self.status.clear();
+        request
     }
 
     pub fn show(
@@ -615,6 +640,22 @@ impl DocDialog {
                                     ui.add(egui::TextEdit::singleline(&mut self.db_password).password(true).desired_width(180.0));
                                     ui.end_row();
                                 }
+                                if self.db_driver == "postgres" {
+                                    ui.label(t("Read timeout (s):", "读取超时（秒）："));
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut self.db_override_timeout, t("Override DSN", "覆盖连接串设置"));
+                                        if self.db_override_timeout {
+                                            ui.add(egui::DragValue::new(&mut self.db_read_timeout).range(0..=i32::MAX));
+                                            ui.weak(t("0 = unlimited", "0 表示不限"));
+                                        } else {
+                                            ui.weak(t("Unlimited if unset", "连接串未设置则不限"));
+                                        }
+                                    }).response.on_hover_text(t(
+                                        "Limits each wait for more data, not total query time. A timeout closes the connection. Verify writes before retrying.",
+                                        "限制每次等待数据的时间，而非查询总时长。超时会断开连接，重试前请先确认写入结果。",
+                                    ));
+                                    ui.end_row();
+                                }
                                 ui.label(t("Table Name:", "表名:"));
                                 ui.add(egui::TextEdit::singleline(&mut self.db_table).desired_width(220.0));
                                 ui.end_row();
@@ -635,31 +676,14 @@ impl DocDialog {
                             }
                             ui.horizontal(|ui| {
                                 if ui.button(t("List Tables", "列出数据表")).clicked() {
-                                    self.pending = true;
-                                    request = Some(native!({
-                                        "op": "db_conn_tables", "driver": self.db_driver.clone(),
-                                        "spec": self.db_spec.clone(), "user": self.db_user.clone(),
-                                        "password": self.db_password.clone(),
-                                    }));
+                                    request = Some(self.database_request("db_conn_tables"));
                                 }
                                 if self.kind == DocKind::DbOpen {
                                     if ui.button(t("Open Table", "打开表")).clicked() {
-                                        self.pending = true;
-                                        request = Some(native!({
-                                            "op": "db_conn_open", "driver": self.db_driver.clone(),
-                                            "spec": self.db_spec.clone(), "user": self.db_user.clone(),
-                                            "password": self.db_password.clone(),
-                                            "table": self.db_table.clone(), "sql": self.db_sql.clone(),
-                                        }));
+                                        request = Some(self.database_request("db_conn_open"));
                                     }
                                 } else if ui.button(t("Save Active Table", "保存当前表")).clicked() {
-                                    self.pending = true;
-                                    request = Some(native!({
-                                        "op": "db_conn_save", "driver": self.db_driver.clone(),
-                                        "spec": self.db_spec.clone(), "user": self.db_user.clone(),
-                                        "password": self.db_password.clone(),
-                                        "table": self.db_table.clone(),
-                                    }));
+                                    request = Some(self.database_request("db_conn_save"));
                                 }
                             });
                         }
@@ -677,5 +701,31 @@ impl DocDialog {
                     }
                 });
         (request, !close)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postgres_timeout_is_an_optional_driver_specific_override() {
+        let mut dialog = DocDialog::new(DocKind::DbOpen, "sample");
+        dialog.db_driver = "postgres".into();
+        dialog.db_spec = "host=localhost read_timeout=25".into();
+        let inherited = dialog.database_request("db_conn_tables");
+        assert!(inherited.get("read_timeout").is_none());
+        assert_eq!(inherited["spec"], "host=localhost read_timeout=25");
+        dialog.db_override_timeout = true;
+        for op in ["db_conn_tables", "db_conn_open", "db_conn_save"] {
+            dialog.db_read_timeout = 12;
+            assert_eq!(dialog.database_request(op)["read_timeout"], 12);
+            dialog.db_read_timeout = 0;
+            assert_eq!(dialog.database_request(op)["read_timeout"], 0);
+        }
+        for driver in ["odbc", "sqlite"] {
+            dialog.db_driver = driver.into();
+            assert!(dialog.database_request("db_conn_open").get("read_timeout").is_none());
+        }
     }
 }

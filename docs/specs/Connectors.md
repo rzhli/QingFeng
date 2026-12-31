@@ -51,8 +51,16 @@ stays replayable. Where the installed tree is silent the choice is marked
 - **HDF5** (*Inferred*): a 1-D dataset becomes one column, a 2-D dataset
   rows × columns; unnamed columns are `Column j`; one dataset per read.
 - **Databases**: one connection per session —
-  `db_connect(:postgres, libpq_string; user, password)` or
-  `db_connect(:odbc, dsn; user, password)`. Postgres.jl speaks the v3
+  `db_connect(:postgres, dsn; user, password, read_timeout)` or
+  `db_connect(:odbc, dsn; user, password)`. For PostgreSQL, `read_timeout`
+  limits each wait for reply data in whole seconds, not the total query time.
+  Omitting it inherits the connection string or URI setting (unlimited if
+  unset); `0` explicitly disables the limit. In Open/Save Database, enable
+  **Override DSN** to set it for listing, opening and saving tables. Allow
+  time for server-side cancellation, e.g. `statement_timeout=30000` (ms)
+  with `read_timeout=40` (s). On timeout the driver closes the connection
+  and raises `08006`; verify the outcome of a write before retrying.
+  Postgres.jl speaks the v3
   extended protocol with `$n` placeholders, ODBC.jl expects `?`; the writer
   picks per driver. `db_tables` reads `information_schema`; identifiers are
   double-quoted. Tests: the PostgreSQL testset runs live against the locally
@@ -81,7 +89,7 @@ stays replayable. Where the installed tree is silent the choice is marked
   `write_sqlite(dt, path; table = "", replace = false)`.
 - HDF5: `hdf5_datasets(path)`, `read_hdf5(path; dataset = nothing, column_names = nothing)`.
 - Parquet: `save_parquet(dt, path)`.
-- Databases: `db_connect(kind, spec; user, password)`, `db_close(conn)`,
+- Databases: `db_connect(kind, spec; user, password, read_timeout = nothing)`, `db_close(conn)`,
   `db_tables(conn)`, `db_readtable(conn, sql; name = "Query")`,
   `db_write_table(conn, dt, name; replace = false)`.
 - Automation: `Application()`; `open_document(app, path)` returns an
@@ -95,11 +103,13 @@ stays replayable. Where the installed tree is silent the choice is marked
 
 ## 4. Tests
 
-`packages/QFConnectors/test/runtests.jl` — 101 assertions. Reference
+`packages/QFConnectors/test/runtests.jl` — Reference
 `.xlsx` samples read (vault-guarded) and Excel / SQLite / HDF5 / Parquet
 round-trip synthetic fixtures (values compared with `isequal`, `missing`
-included). PostgreSQL runs live when the local server is reachable and the
-testset drops its own table afterwards; the ODBC path is compile-checked.
+included). The QFConnectors CI job runs the round trip and a `pg_sleep`
+read-timeout check against PostgreSQL 17. Supplying `QF_TEST_POSTGRES_DSN`
+makes a failed connection a test failure; without it an unavailable local
+server is skipped. The ODBC path is compile-checked.
 The automation testset drives a whole session: open → edit cells and add a
 column → `run_jsl` arithmetic and recorded-report replay → `launch_platform`
 → `save_as` round trips (`.qf`, `.csv`, `.xlsx` via extension dispatch) →

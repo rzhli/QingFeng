@@ -86,6 +86,16 @@ jobs:
           - {package: QFCore, os: ubuntu-24.04, version: 'min', threads: 1}
           - {package: QFData, os: ubuntu-24.04, version: 'min', threads: 1}
           - {package: QFData, os: macos-latest, version: '1', threads: 1}
+    services:
+      postgres:
+        image: ${{ matrix.package == 'QFConnectors' && 'postgres:17' || '' }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       JULIA_NUM_THREADS: ${{ matrix.threads }}
       PROJECT_DIR: ${{ matrix.package == 'QingFeng' && '.' || format('packages/{0}', matrix.package) }}
@@ -120,6 +130,10 @@ jobs:
         run: |
           julia --startup-file=no --project=. -e 'using Pkg; Pkg.resolve(); using QingFeng'
           julia --startup-file=no --project=. test/startup.jl
+
+      - name: Require live PostgreSQL connector tests
+        if: matrix.package == 'QFConnectors'
+        run: echo 'QF_TEST_POSTGRES_DSN=host=127.0.0.1;port=${{ job.services.postgres.ports[5432] }};user=postgres;password=postgres;dbname=postgres;connect_timeout=5' >> "$GITHUB_ENV"
 
       - uses: julia-actions/julia-runtest@v1
         with:

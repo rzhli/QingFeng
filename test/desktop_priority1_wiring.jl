@@ -216,6 +216,12 @@
             @test dbt["ok"] && "tbl_out" in dbt["data"]["tables"]
             dbo = QingFeng.desktop_dispatch(Dict{String,Any}("op" => "db_conn_open", "driver" => "sqlite", "spec" => dbpath, "table" => "tbl_out"))
             @test dbo["ok"] && dbo["data"]["rows"] == 4
+            for op in ("db_conn_tables", "db_conn_open", "db_conn_save")
+                invalid = QingFeng.desktop_dispatch(Dict{String,Any}(
+                    "op" => op, "driver" => "postgres", "spec" => "host=localhost",
+                    "table" => "tbl_out", "read_timeout" => -1))
+                @test !invalid["ok"] && occursin("read_timeout", invalid["error"])
+            end
         end
     end
 end

@@ -1,27 +1,50 @@
 # ---------------------------------------------------------------------------
 # Database clients — `Postgres.jl` for PostgreSQL and `ODBC.jl` for ODBC data
-# sources. Tests use the locally installed PostgreSQL when reachable and skip
-# otherwise; the ODBC path is guarded on installed drivers/DSNs.
+# sources.
 # ---------------------------------------------------------------------------
 
+function _postgres_params(spec; user = nothing, password = nothing, read_timeout = nothing)
+    if read_timeout !== nothing
+        read_timeout isa Integer && !(read_timeout isa Bool) && 0 <= read_timeout <= typemax(Int32) ||
+            throw(ArgumentError("read_timeout must be an integer between 0 and $(typemax(Int32)) seconds."))
+    end
+    dsn = String(spec)
+    user === nothing && password === nothing && read_timeout === nothing &&
+        return Postgres.parse_dsn(dsn)
+    if user !== nothing && !occursin(r"^postgres(?:ql)?://"i, dsn)
+        escaped = replace(String(user), "\\" => "\\\\", "'" => "\\'")
+        dsn *= ";user='$escaped'"
+    end
+    params = Postgres.parse_dsn(dsn)
+    options = (; (key => getproperty(params, key) for key in propertynames(params))...)
+    return Postgres.ConnectionParams(; options...,
+        user = user === nothing ? params.user : String(user),
+        password = password === nothing ? params.password : String(password),
+        read_timeout = read_timeout === nothing ? params.read_timeout : Int(read_timeout))
+end
+
 """
-    db_connect(kind, spec; user = nothing, password = nothing)
+    db_connect(kind, spec; user = nothing, password = nothing, read_timeout = nothing)
 
 Open a database connection. `kind = :postgres` takes a libpq-style
-connection string (`"host=...;port=...;user=...;dbname=..."`; `user` /
-`password` are appended when given); `kind = :odbc` takes a DSN or
+connection string or PostgreSQL URI. `user` and `password` override the DSN.
+`read_timeout` limits each wait for more reply data in whole seconds. Omit it
+to use the DSN setting (unlimited if unset), or pass `0` to disable it. On
+timeout Postgres closes the connection and raises error `08006`. A write may
+have completed; check the database before retrying.
+
+`kind = :odbc` takes a DSN or
 `DSN=...;...` string with optional `user` / `password` (credentials go
 through `Base.SecretBuffer` handling in ODBC.jl). Returns the `DBInterface`
 connection; close it with `db_close`.
 """
 function db_connect(kind::Symbol, spec::AbstractString;
-                    user = nothing, password = nothing)
+                    user = nothing, password = nothing, read_timeout = nothing)
     if kind === :postgres
-        s = String(spec)
-        user === nothing || (s *= ";user=" * String(user))
-        password === nothing || (s *= ";password=" * String(password))
-        return DBInterface.connect(Postgres.Connection, s)
+        params = _postgres_params(spec; user, password, read_timeout)
+        return DBInterface.connect(Postgres.Connection, params)
     elseif kind === :odbc
+        read_timeout === nothing || throw(ArgumentError("read_timeout is only supported for PostgreSQL."))
         if user === nothing && password === nothing
             return ODBC.Connection(String(spec))
         end
