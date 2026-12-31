@@ -55,6 +55,45 @@ model, a reader, a writer, and round-trip tests.
   Capture to Notebook, blocks with an embedded log, run-all, section numbers,
   reorder, and export to script or workflow.
 
+### Teaching journals (`.jrn`)
+
+Use **File → Open** with a JMP text journal. Expand **Teaching statistics
+through pharma cases → 1. Is the process stable?** and click **Tablet
+Production.jmp**. Browsing does not replace the current table. Clicking a
+table button imports a new, unsaved table; use **Save As** to keep a `.qf`
+copy. The original journal remains read-only.
+
+There are two distinct analysis paths in this lesson:
+
+- For the paired charts, choose **Control Chart**, put **Dissolution** in Y,
+  leave X and Phase blank, and use Auto or IMR. Leave capability enabled.
+  Column Info → Spec Limits has only **LSL = 70**. The optional specification
+  line is independent of the statistical control limits. For the 90 rows,
+  14 observations fall below 70 even though they are inside the individual
+  control limits. The observed percentage counts strict violations, not
+  points on a limit.
+- The table script **Exploration → Control Chart and Distribution** uses
+  **Disso** with **API Lot No** as labels, explicitly supplies LSL = 70,
+  requests a normal probability plot and disables the second Shewhart chart.
+  Its single chart is intentional.
+
+Within sigma defaults to the mean successive absolute difference divided
+by `2 / sqrt(π)`; overall sigma is the sample standard deviation. Stability
+index is overall divided by within. Both expected percentages assume normal
+data. One-sided capability intervals use noncentral t inversion, with
+moment-matched effective degrees of freedom for overlapping two-point moving
+ranges. This approximation need not reproduce another application's rounding.
+
+`journal_catalog(path)` reads sections, text and table buttons without
+executing JSL, following web links or decoding pictures. Pass the selected
+`catalog.sources[index]` to `journal_table` to import numeric/character
+columns with literal values. Localized names prefer English to keep column
+references consistent. Table scripts are stored, not automatically run;
+only the supported script subset can be replayed. Formula expressions are
+retained as text, and cells with no saved values remain missing. Only the
+recognized palette and marker codes are mapped, not arbitrary row-state
+encodings, custom colors, filter views or the original page layout.
+
 ## 2. Decisions (Inferred where the tree is silent)
 
 - **Package `QFDoc`** depends on `QFCore` / `QFData` / `QFScript`
@@ -121,7 +160,8 @@ model, a reader, a writer, and round-trip tests.
 ## 3. API (exports)
 
 - Journals: `Journal`, `PictureNode`, `OpaqueNode`, `journal_text`,
-  `journal_from_text`, `save_journal`, `load_journal`.
+  `journal_from_text`, `save_journal`, `load_journal`, `journal_catalog`,
+  `journal_table`.
 - Projects: `Project`, `ProjectTable`, `ProjectLayout`, `SplitterBox`,
   `TabBox`, `TabPageBox`, `OpaqueLayout`, `add_table!`, `project_script`,
   `project_from_text`, `save_project`, `load_project`.

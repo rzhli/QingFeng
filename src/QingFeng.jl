@@ -842,6 +842,18 @@ function _report_nodes!(out, node, depth::Int, plots::Ref{Int})
         entry["kind"] = "table"
         entry["columns"] = node.columns
         entry["rows"] = [String[format_number(c) for c in row] for row in node.rows]
+        presentation = get(node.meta, "presentation", "")
+        if presentation in ("control_summary", "capability_indices", "nonconformance_pct")
+            for (index, row) in pairs(node.rows), (position, value) in pairs(row)
+                value isa AbstractFloat && isfinite(value) || continue
+                if presentation == "control_summary"
+                    isinteger(value) || (entry["rows"][index][position] = string(round(value; sigdigits = 7)))
+                else
+                    digits = presentation == "capability_indices" ? 3 : 4
+                    entry["rows"][index][position] = string(round(value; digits))
+                end
+            end
+        end
         # Preserve precision until the interactive summary formats LogWorth.
         # Six-digit text followed by three decimals can round twice (14.636519 -> 14.636).
         if get(node.meta,"presentation","") == "effect_summary"

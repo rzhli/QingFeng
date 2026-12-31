@@ -344,6 +344,9 @@ function _jmp_live_properties(expressions)
                 push!(props, Notes(m.captures[1]))
             elseif (m = match(r"^Units\(\s*\"((?:[^\"\\]|\\.)*)\"\s*\)$"s, e)) !== nothing
                 push!(props, Units(m.captures[1]))
+            elseif startswith(e, "Spec Limits(")
+                lower, upper, target = (first(pair_numbers(e, key)) for key in ("LSL", "USL", "Target"))
+                all(isnothing, (lower, upper, target)) || push!(props, SpecLimits(; lsl = lower, usl = upper, target))
             elseif (m = match(r"^Design Role\(\s*Design ?Role\(\s*\"?([^\"\)]+?)\"?\s*\)\s*\)$", e)) !== nothing
                 push!(props, DesignRole(strip(m.captures[1])))
             elseif (m = match(r"^Value Order\(\s*\{\s*Custom Order\(\s*\{(.*)\}\s*\)\s*\}\s*\)$"s, e)) !== nothing

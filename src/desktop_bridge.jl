@@ -259,6 +259,16 @@ function _desktop_launch_options(platform::Symbol, table::DataTable, raw)
     raw isa AbstractDict || throw(ArgumentError("'options' must be an object."))
     isempty(raw) && return options, level
     if platform === :ControlChart
+        for (key, sym) in (("auto_capability", :auto_capability), ("show_spec_limits", :show_spec_limits),
+                           ("normal_quantile_plot", :normal_quantile_plot))
+            haskey(raw, key) && (options[sym] = _desktop_boolean(raw, key))
+        end
+        limits = Dict{Symbol,Any}()
+        for key in ("lsl", "usl", "target")
+            value = _desktop_opt_float(raw, key)
+            value === nothing || (limits[Symbol(key)] = value)
+        end
+        isempty(limits) || (options[:capability] = limits)
         if haskey(raw, "chart")
             c = lowercase(strip(String(raw["chart"])))
             if !isempty(c) && c != "auto"
@@ -985,6 +995,7 @@ function desktop_dispatch(request)
                 throw(ArgumentError("Unknown desktop operation '$operation'."))
             value = _desktop_guarded_operation(parsed, operation)
             message = value isa AbstractString ? value :
+                operation == "doc_journal" ? (haskey(value, "opened_table") ? "Opened $(value["opened_table"])." : "Journal ready.") :
                 operation in ("table_options", "row_menu") ? "Table updated." :
                 startswith(operation, "formula_") ? "Formula ready." :
                 operation == "database_tables" ? "Found $(length(value["tables"])) SQLite table(s)." :

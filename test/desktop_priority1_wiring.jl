@@ -172,6 +172,36 @@
             jl = QingFeng.desktop_dispatch(Dict{String,Any}("op" => "doc_journal", "action" => "load", "path" => jpath))
             @test jl["ok"] && length(jl["data"]["items"]) == 1
 
+            teaching_path = joinpath(dir, "Teaching.JRN")
+            source = """New Table("Tablets.jmp", Add Rows(4), New Column("Rate", Numeric, "Continuous",
+                Set Property("Spec Limits", {LSL(70)}), Set Values([72, 69, 74, 71])))"""
+            write(teaching_path, "ListBox(sub(ButtonBox(title(\"Tablets.jmp\"), scriptText($(QingFeng.QFScript.script_string(source)))), " *
+                "ButtonBox(title(\"Broken\"), scriptText(\"New Table()\"))))")
+            journal_request = Dict{String,Any}("op" => "doc_journal", "action" => "load", "path" => teaching_path)
+            catalog = QingFeng.desktop_dispatch(journal_request)
+            @test catalog["ok"] && length(catalog["data"]["entries"]) == 2
+            @test QingFeng.SESSION[].table.name == "Main"
+            @test !QingFeng.desktop_dispatch(merge(journal_request, Dict("action" => "save")))["ok"]
+            open_request = Dict{String,Any}("op" => "doc_journal", "action" => "open_table",
+                "catalog_id" => catalog["data"]["catalog_id"], "table" => 1)
+            @test !QingFeng.desktop_dispatch(merge(open_request, Dict("table" => 2)))["ok"]
+            latest = QingFeng.desktop_dispatch(journal_request)
+            @test !QingFeng.desktop_dispatch(open_request)["ok"]
+            @test QingFeng.SESSION[].table.name == "Main"
+            open_request["catalog_id"] = latest["data"]["catalog_id"]
+            opened = QingFeng.desktop_dispatch(open_request)
+            @test opened["ok"] && opened["data"]["opened_table"] == "Tablets"
+            @test opened["snapshot"]["page"]["total"] == 4
+            analysis = QingFeng.desktop_dispatch(Dict{String,Any}("op" => "launch", "platform" => "ControlChart",
+                "roles" => Dict("y" => ["Rate"]), "options" => Dict("chart" => "imr", "show_spec_limits" => true,
+                "auto_capability" => true, "normal_quantile_plot" => true)))
+            @test analysis["ok"] && analysis["snapshot"]["report"]["nplots"] == 4
+            nodes = analysis["snapshot"]["report"]["nodes"]
+            @test any(node -> get(node, "text", "") == "Nonconformance", nodes)
+            @test any(node -> get(node, "plotKind", "") == "control_chart" && get(node["meta"], "lsl", nothing) == 70, nodes)
+            reset_main!()
+            QingFeng._desktop_clear_report!()
+
             # Notebook
             nbpath = joinpath(dir, "book.qfnb")
             blocks = [Dict("kind" => "text", "source" => "Intro"), Dict("kind" => "script", "source" => "x = 2 + 3;")]

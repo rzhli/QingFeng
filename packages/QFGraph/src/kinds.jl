@@ -547,14 +547,32 @@ function _draw!(fig, ::Val{:control_chart}, spec, data)
     labels = _labels(_dat(spec, "labels"))
     n = length(stat)
     idx = collect(1.0:n)
-    ax = Axis(fig[1, 1]; xlabel = "Sample", ylabel = string(_opt(spec, "ylabel", "")),
-              title = string(_opt(spec, "kind", "")) * " Chart")
+    markers = get(spec.data, "row_markers", Int[])
+    colors = get(spec.data, "row_colors", Int[])
+    individual = length(markers) == length(colors) == n && n > 0
+    ax = Axis(fig[1, 1]; xlabel = individual ? "Subgroup" : "Sample", ylabel = string(_opt(spec, "ylabel", "")),
+              title = individual ? "" : string(_opt(spec, "kind", "")) * " Chart")
     n <= 30 && length(labels) == n && (ax.xticks = (idx, labels))
-    lines!(ax, idx, stat; color = _color(1))
-    scatter!(ax, idx, stat; color = _color(1), markersize = 6)
+    if individual
+        lines!(ax, idx, stat; color = :gray)
+        shapes = [marker == 3 ? :utriangle : :circle for marker in markers]
+        strokes = [color == 2 ? :crimson : color in (0, 3) ? :seagreen : :steelblue for color in colors]
+        scatter!(ax, idx, stat; marker = shapes, color = :white, strokecolor = strokes, strokewidth = 1, markersize = 7)
+    else
+        lines!(ax, idx, stat; color = _color(1))
+        scatter!(ax, idx, stat; color = _color(1), markersize = 6)
+    end
     lines!(ax, idx, center; color = :green, label = "Avg")
-    lines!(ax, idx, lcl; color = :red, linestyle = :dash, label = "LCL")
-    lines!(ax, idx, ucl; color = :red, linestyle = :dash, label = "UCL")
+    lines!(ax, idx, lcl; color = :red, linestyle = individual ? :solid : :dash, label = "LCL")
+    lines!(ax, idx, ucl; color = :red, linestyle = individual ? :solid : :dash, label = "UCL")
+    show_specs = false
+    for (key, label) in (("lsl", "LSL"), ("usl", "USL"), ("target", "Target"))
+        limit = _opt(spec, key, nothing)
+        limit isa Real && isfinite(limit) || continue
+        hlines!(ax, [Float64(limit)]; color = :darkorange, linestyle = :dot, linewidth = 2, label)
+        show_specs = true
+    end
+    show_specs && axislegend(ax; position = :rt)
     viol = [Int(v) for v in get(spec.data, "violations", Int[]) if 1 <= v <= n]
     isempty(viol) || scatter!(ax, idx[viol], stat[viol]; color = :red, markersize = 10, marker = :xcross)
     phases = get(spec.data, "phase", Any[])
@@ -594,12 +612,24 @@ end
 function _draw!(fig, ::Val{:capability_histogram}, spec, data)
     v = _floats(_dat(spec, "values"))
     col = string(_opt(spec, "column", ""))
-    ax = Axis(fig[1, 1]; xlabel = col, ylabel = "Count", title = "Capability: " * col)
-    isempty(v) || hist!(ax, v; bins = _bins(length(v)), color = (_color(1), 0.75), strokewidth = 1, strokecolor = :black)
+    density = !isempty(v) && haskey(spec.options, "within_sigma") && haskey(spec.options, "overall_sigma")
+    ax = Axis(fig[1, 1]; xlabel = col, ylabel = density ? "Density" : "Count", title = "Capability: " * col)
+    isempty(v) || hist!(ax, v; bins = _bins(length(v)), normalization = density ? :pdf : :none,
+                        color = (:seagreen, 0.32), strokewidth = 1, strokecolor = :gray)
     lsl = _opt(spec, "lsl", NaN)
     target = _opt(spec, "target", NaN)
     usl = _opt(spec, "usl", NaN)
     has_leg = false
+    if density
+        center = mean(v)
+        for (key, label, style, color) in (("overall_sigma", "Overall", :dot, :black), ("within_sigma", "Within", :solid, :royalblue))
+            sigma = spec.options[key]
+            grid = range(center - 3.5sigma, center + 3.5sigma; length = 201)
+            curve = [exp(-0.5 * ((point - center) / sigma)^2) / (sigma * sqrt(2pi)) for point in grid]
+            lines!(ax, grid, curve; color, linestyle = style, linewidth = 2, label)
+        end
+        has_leg = true
+    end
     if lsl isa Real && isfinite(lsl)
         vlines!(ax, [Float64(lsl)]; color = :red, linestyle = :dash, linewidth = 2, label = "LSL")
         has_leg = true

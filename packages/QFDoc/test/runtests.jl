@@ -44,6 +44,85 @@ _has_item(f, items) = any(i -> f(i) || (i isa OutlineNode && _has_item(f, i.chil
         @test j7.items[1].png == UInt8[0x89, 0x50, 0x4e, 0x47]
     end
 
+    @testset "Teaching journal: literal table import and control chart replay" begin
+        source = """
+        New Table("Tablet Production.jmp", Add Rows(5),
+            New Table Variable(["en" => "Reference", "zh-CN" => "参考"], "Tablets"),
+            New Script(["en" => "Control Chart and Distribution", "ja" => "管理図", "zh-CN" => "控制图和分布"],
+                Control Chart Builder(Show Two Shewhart Charts(0), Show Limit Labels(1),
+                    Variables(Y(:Disso), Time(:API Lot No)),
+                    Chart(Points(Statistic("Individual")), Limits(Sigma("Moving Range"), Spec Limits(1)),
+                          Add Spec Limits({LSL(70)}), Process Capability Analysis(Normal Probability Plot(1))),
+                    Show Control Panel(0))),
+            New Script("Distribution", Distribution(Nominal Distribution(Column(:Mag. Stearate Supplier)))),
+            New Script("Stored only", NotImplemented("unknown", {1, 2})),
+            New Column("Selected", Numeric, "Nominal", Formula(Selected(Row State())), Set Selected, Hide),
+            New Column("Disso", Numeric, "Continuous", Hide, Set Values([72, 68, ., 71, 74])),
+            New Column(["en" => "Dissolution", "zh-CN" => "溶解"], Numeric, "Continuous", Format("Best", 10),
+                       Set Property("Spec Limits", {LSL(70), Show Limits(0)}), Set Property("Notes", "Rate"),
+                       Set Property("Forced Values", {68, 71, 72, 74}), Set Values([72, 68, ., 71, 74])),
+            New Column("API Lot No", Character, "Nominal", Hide, Set Values({"A", "B", "C", "D", "E"})),
+            New Column("Mag. Stearate Supplier", Character(6), "Nominal", Set Property("Tags", {"Supplier"}),
+                       Set Values({"Jones", "Smith", "", "Smith", "Jones"})),
+            Set Row States([1152, 848, 0, 1152, 1152]),
+            Group Scripts("Exploration", {"Control Chart and Distribution", "Distribution"}),
+            Group Scripts(Path("Modeling", "OLS"), {"Stored only"}),
+            Group Columns("Responses", :Disso, 2),
+            Group Columns(Path("Factors", "Nominal"), :Mag. Stearate Supplier, 1)
+        );"""
+        encoded = replace(script_string(source), "\\\"" => "\\!\"", "\n" => "\\!n")
+        mktempdir() do directory
+            path = joinpath(directory, "课程.jrn")
+            write(path, """\ufeff/* JMP 19 */
+                ListBox(vertical,near,sub(
+                    PictureBox(sub(PictBox(picture(png(10,"not decoded"))))),
+                    OutlineBox(open(0),title("Pharma"),sub(OutlineBox(open(1),title("Stability"),sub(
+                        TextEditBox("<i>Stable?</i>",bullet,), TextEditBox(".",hide,),
+                        ButtonBox(title("Web"),scriptText("Web()")),
+                        ButtonBox(title("Tablet Production.jmp"),scriptText($encoded),),)))),
+                ))""")
+            catalog = journal_catalog(path)
+            section = only(catalog.entries)
+            @test section["title"] == "Pharma" && !section["open"]
+            lesson = only(section["children"])
+            @test lesson["open"] && length(lesson["children"]) == 2
+            @test lesson["children"][1]["text"] == "• Stable?"
+            @test lesson["children"][2]["table"] == 1
+            table = journal_table(only(catalog.sources))
+            @test table.name == "Tablet Production" && n_rows(table) == 5 && n_cols(table) == 5
+            @test table.table_variables["Reference"] == "Tablets"
+            @test ismissing(table[:Dissolution][3]) && ismissing(table[Symbol("Mag. Stearate Supplier")][3])
+            @test all(ismissing, table[:Selected]) && table.metadata["cached_formulas"]["Selected"] == "Selected(Row State())"
+            @test get_property(column(table, :Disso), SpecLimits) === nothing
+            @test get_property(column(table, :Dissolution), SpecLimits).lsl == 70
+            @test get_property(column(table, :Dissolution), Notes).text == "Rate"
+            attrs = table.metadata["desktop_columns"]
+            @test attrs["Disso"]["hidden"] && attrs["Dissolution"]["group"] == "Responses"
+            @test attrs["Dissolution"]["forced_values"] == [68, 71, 72, 74]
+            @test attrs["Mag. Stearate Supplier"]["tags"] == ["Supplier"]
+            @test attrs["Mag. Stearate Supplier"]["subgroup"] == "Nominal"
+            @test table.metadata["desktop_script_groups"][2]["path"] == ["Modeling", "OLS"]
+            @test table.row_states.marker[1:2] == [7, 3] && table.row_states.color[1:2] == [3, 2]
+            @test length(table.table_scripts) == 3 && first(table.table_scripts).name == "Control Chart and Distribution"
+            @test only(run_script(table.table_scripts[2].source; table)).platform == :Distribution
+            report = only(run_script(first(table.table_scripts).source; table))
+            @test report.input[:chart] == :im && report.input[:X] == [Symbol("API Lot No")]
+            @test _has_item(node -> node isa PlotNode && node.spec.kind == :normal_quantile_plot, report.root.children)
+            @test _has_item(node -> node isa PlotNode && node.spec.kind == :control_chart &&
+                node.spec.options["lsl"] == 70 && node.spec.data["labels"] == ["A", "B", "D", "E"] &&
+                node.spec.data["row_markers"] == [7, 3, 7, 7], report.root.children)
+            @test render_text(only(run_script(only(report.script); table))) == render_text(report)
+            saved = load_table(save_table(table, joinpath(directory, "tablet.qf")))
+            @test saved.row_states == table.row_states
+            @test get_property(column(saved, :Dissolution), SpecLimits).lsl == 70
+            @test first(saved.table_scripts).source == first(table.table_scripts).source
+        end
+        @test_throws ArgumentError journal_table(source * " Web();")
+        @test_throws ArgumentError journal_table(replace(source, "Add Rows(5)" => "Add Rows(4)"))
+        @test_throws ArgumentError journal_table(replace(source, "72, 68" => "Run(), 68"))
+        @test_throws ArgumentError run_script("Control Chart Builder(Variables(Y(:Yield)), Chart(Points(Statistic(\"XBar\"))))"; table = sample_table())
+    end
+
     @testset "project: synthetic" begin
         p = Project(name = "Demo")
         add_table!(p, "/tmp/a.csv"; window_id = "w1")     # the name derives from the path

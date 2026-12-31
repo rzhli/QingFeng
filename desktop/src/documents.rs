@@ -37,6 +37,25 @@ pub struct JournalEntry {
     pub text: String,
 }
 
+fn journal_sections(ui: &mut egui::Ui, entries: &[Value], catalog_id: u64, request: &mut Option<Value>) {
+    for (index, entry) in entries.iter().enumerate() {
+        let title = entry["title"].as_str().unwrap_or_default();
+        if let Some(children) = entry["children"].as_array() {
+            egui::CollapsingHeader::new(egui::RichText::new(title).strong().size(16.0))
+                .id_salt(("journal_section", catalog_id, index))
+                .show_background(true)
+                .default_open(entry["open"].as_bool().unwrap_or(true))
+                .show(ui, |ui| journal_sections(ui, children, catalog_id, request));
+        } else if let Some(table) = entry["table"].as_u64() {
+            if ui.button(title).on_hover_text(t("Open embedded data table", "打开内嵌数据表")).clicked() {
+                *request = Some(native!({"op":"doc_journal", "action":"open_table", "catalog_id":catalog_id, "table":table}));
+            }
+        } else if let Some(text) = entry["text"].as_str() {
+            ui.label(text);
+        }
+    }
+}
+
 pub struct NotebookCell {
     pub kind: String, // "script" or "text" or "section"
     pub source: String,
@@ -57,6 +76,7 @@ pub struct DocDialog {
     pub error: String,
     // Journal
     pub journal_items: Vec<JournalEntry>,
+    journal_catalog: Option<(u64, Vec<Value>)>,
     pub new_section_title: String,
     // Notebook
     pub notebook_blocks: Vec<NotebookCell>,
@@ -104,6 +124,7 @@ impl DocDialog {
             status: String::new(),
             error: String::new(),
             journal_items: Vec::new(),
+            journal_catalog: None,
             new_section_title: String::new(),
             notebook_blocks: vec![NotebookCell {
                 kind: "script".into(),
@@ -172,7 +193,16 @@ impl DocDialog {
         self.error.clear();
         match op {
             "doc_journal" => {
-                if let Some(st) = data["section_title"].as_str() {
+                if let (Some(id), Some(entries)) = (data["catalog_id"].as_u64(), data["entries"].as_array()) {
+                    self.title = data["title"].as_str().unwrap_or("Journal").into();
+                    self.journal_catalog = Some((id, entries.clone()));
+                    self.status.clear();
+                } else if let Some(name) = data["opened_table"].as_str() {
+                    self.status = format!("{}: {name} ({} × {})", t("Opened", "已打开"),
+                        data["rows"].as_u64().unwrap_or_default(), data["columns"].as_u64().unwrap_or_default());
+                } else if let Some(st) = data["section_title"].as_str() {
+                    self.journal_catalog = None;
+                    if self.path.to_lowercase().ends_with(".jrn") { self.path.clear(); }
                     self.journal_items.push(JournalEntry {
                         title: st.into(),
                         text: data["text"].as_str().unwrap_or_default().into(),
@@ -183,6 +213,7 @@ impl DocDialog {
                     )
                     .into();
                 } else if let Some(items) = data["items"].as_array() {
+                    self.journal_catalog = None;
                     if let Some(title) = data["title"].as_str() {
                         self.title = title.into();
                     }
@@ -376,6 +407,14 @@ impl DocDialog {
         let mut request = None;
         ui.add_enabled_ui(!self.pending && !busy, |ui| {
                     match self.kind {
+                        DocKind::Journal if self.journal_catalog.is_some() => {
+                            if let Some((id, entries)) = &self.journal_catalog {
+                                ui.weak(t("Read-only journal · Buttons import data without running JSL.",
+                                    "只读记录 · 点击按钮导入数据，不自动执行 JSL。"));
+                                ui.separator();
+                                journal_sections(ui, entries, *id, &mut request);
+                            }
+                        }
                         DocKind::Journal => {
                             ui.horizontal(|ui| {
                                 ui.label(t("Title:", "标题:"));
@@ -412,7 +451,7 @@ impl DocDialog {
                             });
                             ui.separator();
                             ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut self.path).hint_text(t("Path (.qfjrn)", "路径 (.qfjrn)")).desired_width(280.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.path).hint_text(t("Path (.qfjrn / .jrn)", "路径 (.qfjrn / .jrn)")).desired_width(280.0));
                                 if ui.button(t("Save", "保存")).clicked() {
                                     let items: Vec<Value> = self.journal_items.iter()
                                         .map(|e| native!({"title": e.title.clone(), "text": e.text.clone()})).collect();
@@ -707,6 +746,21 @@ impl DocDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_table_catalog_stays_open_after_import() {
+        let mut dialog = DocDialog::new(DocKind::Journal, "");
+        dialog.receive("doc_journal", &native!({"catalog_id":7, "title":"Teaching",
+            "entries":[{"title":"Tablet Production.jmp", "table":1}]}));
+        dialog.receive("doc_journal", &native!({"opened_table":"Tablet Production", "rows":90, "columns":24}));
+        assert_eq!(dialog.title, "Teaching");
+        let (id, entries) = dialog.journal_catalog.as_ref().unwrap();
+        assert_eq!(*id, 7);
+        assert_eq!(entries[0]["table"], 1);
+        assert!(dialog.status.contains("90 × 24"));
+        dialog.receive("doc_journal", &native!({"title":"Native", "items":[]}));
+        assert!(dialog.journal_catalog.is_none());
+    }
 
     #[test]
     fn postgres_timeout_is_an_optional_driver_specific_override() {

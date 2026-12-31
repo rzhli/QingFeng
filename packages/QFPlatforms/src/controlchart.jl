@@ -199,7 +199,7 @@ function _cc_oc_node(kind::Symbol, res)
 end
 
 function _cc_chart_node(sub::DataTable, y::Symbol, xcol, kind::Symbol, chart::Symbol, opts::Dict{Symbol,Any},
-                        k::Float64, level::Float64)
+                        k::Float64, level::Float64; summary = nothing)
     kind === :cusum && return _cc_cusum_node(sub, y, xcol, chart, opts, k)
     segs = _cc_segments(sub, opts)
     results = Any[(p, _cc_kernel(kind, seg, y, xcol, chart, opts, k)) for (p, seg) in segs]
@@ -241,12 +241,18 @@ function _cc_chart_node(sub::DataTable, y::Symbol, xcol, kind::Symbol, chart::Sy
                        "box_plots" => kind === :xbar && get(opts, :box_plots, false),
                        "sigma_source" => _cc_source(results[end][2]))))]
     cols = phased ? ["Phase", "Parameter", "Value"] : ["Parameter", "Value"]
-    push!(kids, OutlineNode("Limits", TableNode(cols, limit_rows;
-                                                meta = Dict("sigma_source" => _cc_source(results[end][2])))))
+    if summary === nothing
+        push!(kids, OutlineNode("Limits", TableNode(cols, limit_rows;
+                                                    meta = Dict("sigma_source" => _cc_source(results[end][2])))))
+    else
+        result = only(results)[2]
+        source = result.sigma_source == "average moving range" ? "Moving Range" : result.sigma_source
+        push!(summary, Any[kind === :im ? "Individual" : "Moving Range", first(lo), first(cen), first(hi), source, 1])
+    end
     tn = _cc_tests_node(hits, get(opts, :tests, nothing) ∉ (nothing, false) || get(opts, :westgard, nothing) ∉ (nothing, false))
     tn === nothing || push!(kids, tn)
     first_of_pair = _CC_CHARTS[chart][1] === kind
-    if first_of_pair && haskey(opts, :capability)
+    if summary === nothing && first_of_pair && haskey(opts, :capability)
         push!(kids, _cc_capability_node(sub, y, xcol, kind, chart, opts, k, level))
     end
     if first_of_pair && get(opts, :oc_curve, false)
@@ -254,6 +260,91 @@ function _cc_chart_node(sub::DataTable, y::Symbol, xcol, kind::Symbol, chart::Sy
         oc === nothing || push!(kids, oc)
     end
     return OutlineNode(_cc_title(kind, String(y), on), kids)
+end
+
+function _cc_index_table(stats, prefix, level)
+    rows = Vector{Any}[]
+    isfinite(stats.cp) && push!(rows, Any[prefix * "p", stats.cp, stats.cp_lower, stats.cp_upper])
+    bounds = !isfinite(stats.cpu) ? (stats.cpl_lower, stats.cpl_upper) :
+             !isfinite(stats.cpl) ? (stats.cpu_lower, stats.cpu_upper) : (stats.cpk_lower, stats.cpk_upper)
+    push!(rows, Any[prefix * "pk", stats.cpk, bounds...])
+    isfinite(stats.cpl) && push!(rows, Any[prefix * "pl", stats.cpl, stats.cpl_lower, stats.cpl_upper])
+    isfinite(stats.cpu) && push!(rows, Any[prefix * "pu", stats.cpu, stats.cpu_lower, stats.cpu_upper])
+    confidence = _cc_num(100 * level) * "%"
+    return TableNode(["Index", "Estimate", "Lower $confidence", "Upper $confidence"], rows;
+                     meta = Dict("presentation" => "capability_indices"))
+end
+
+"Moment-matched sigma degrees of freedom for overlapping two-point normal moving ranges."
+function _cc_mr2_df(count)
+    ranges = count - 1
+    adjacent_covariance = sqrt(3) / 2 + pi / 12 - 1
+    return ranges / (pi - 2 + 4 * (ranges - 1) / ranges * adjacent_covariance)
+end
+
+function _cc_individual_report(sub, response, xcol, chart, opts, k, level, limits)
+    summary = Vector{Any}[]
+    charts = ReportNode[_cc_chart_node(sub, response, xcol, kind, chart, opts, k, level; summary)
+                        for kind in _CC_CHARTS[chart]]
+    visible_rows = findall(value -> value isa Real && isfinite(value), column(sub, response).data)
+    markers = sub.row_states.marker[visible_rows]
+    colors = sub.row_states.color[visible_rows]
+    for panel in charts
+        spec = first(panel.children).spec
+        spec.options["display_width"] = 350
+        spec.data["row_markers"] = markers
+        spec.data["row_colors"] = colors
+    end
+    individual = first(charts).children[1].spec
+    values = individual.data["statistic"]
+    sigma = first(individual.data["sigma"])
+    source = individual.options["sigma_source"]
+    lower, target, upper = limits
+    plot_options = Dict{String,Any}("column" => String(response), "display_width" => 265)
+    summary_rows = Vector{Any}[]
+    for (name, limit) in (("LSL", lower), ("Target", target), ("USL", upper))
+        limit === nothing && continue
+        push!(summary_rows, Any[name, limit])
+        plot_options[lowercase(name)] = limit
+        get(opts, :show_spec_limits, false) && (individual.options[lowercase(name)] = limit)
+    end
+    details = ReportNode[TableNode(["Points plotted", "LCL", "Avg", "UCL", "Limits Sigma", "Subgroup Size"], summary;
+                                   meta = Dict("presentation" => "control_summary"))]
+    if sigma > 0 && length(values) >= 2 && std(values) > 0
+        mr2 = source == "average moving range" && get(opts, :range_span, 2) == 2
+        within = QFStats.process_capability(values; lsl = lower, target, usl = upper, sigma, level,
+            sigma_df = mr2 ? _cc_mr2_df(length(values)) : nothing)
+        overall = QFStats.process_capability(values; lsl = lower, target, usl = upper, level)
+        append!(summary_rows, [Any["N", overall.n], Any["Sample Mean", overall.mean],
+            Any["Within Sigma", within.std], Any["Overall Sigma", overall.std],
+            Any["Stability Index", overall.std / within.std]])
+        plot_options["within_sigma"] = within.std
+        plot_options["overall_sigma"] = overall.std
+        histogram = PlotNode(PlotSpec(:capability_histogram; data = Dict("values" => values), options = plot_options))
+        outside = Vector{Any}[]
+        lower === nothing || push!(outside, Any["Below LSL", overall.actual_pct_below, within.pct_below, overall.pct_below])
+        upper === nothing || push!(outside, Any["Above USL", overall.actual_pct_above, within.pct_above, overall.pct_above])
+        push!(outside, Any["Total Outside", overall.actual_pct_total, within.pct_total, overall.pct_total])
+        children = ReportNode[
+            OutlineNode("Histogram", histogram),
+            OutlineNode("Process Summary", ReportNode[TableNode(["Statistic", "Value"], summary_rows;
+                meta = Dict("presentation" => "control_summary")),
+                TextNode("Within sigma: $source.")]),
+            OutlineNode("Within Sigma Capability", _cc_index_table(within, "C", level)),
+            OutlineNode("Overall Sigma Capability", _cc_index_table(overall, "P", level)),
+            OutlineNode("Nonconformance", TableNode(["Portion", "Observed %", "Expected Within %", "Expected Overall %"], outside;
+                meta = Dict("presentation" => "nonconformance_pct")))]
+        if get(opts, :normal_quantile_plot, false)
+            push!(children, OutlineNode("Normal Probability Plot", PlotNode(PlotSpec(:normal_quantile_plot;
+                data = Dict("values" => sort(values)), options = Dict("column" => String(response))))))
+        end
+        push!(details, OutlineNode("Process Capability Analysis", children; meta = Dict("layout" => "capability")))
+    else
+        push!(details, TextNode("Capability requires at least two observations and positive within and overall sigma."))
+    end
+    title = chart === :imr ? "Individual & Moving Range chart of $response" : "Individual chart of $response"
+    return OutlineNode(title, ReportNode[OutlineNode("Control Charts", charts),
+        OutlineNode("$response Limit Summaries", details)]; meta = Dict("layout" => "control_capability"))
 end
 
 function _cc_cusum_node(sub::DataTable, y::Symbol, xcol, chart::Symbol, opts::Dict{Symbol,Any}, k::Float64)
@@ -352,6 +443,9 @@ function _cc_parts(roles::RoleSpec, xcol, chart::Symbol, opts::Dict{Symbol,Any},
     haskey(opts, :sigma) && push!(parts, "Sigma( $(_cc_num(opts[:sigma])) )")
     haskey(opts, :range_span) && push!(parts, "Range Span( $(Int(opts[:range_span])) )")
     get(opts, :median_moving_range, false) && push!(parts, "Median Moving Range( 1 )")
+    get(opts, :auto_capability, true) || push!(parts, "Auto Capability( 0 )")
+    get(opts, :show_spec_limits, false) && push!(parts, "Show Spec Limits( 1 )")
+    get(opts, :normal_quantile_plot, false) && push!(parts, "Normal Probability Plot( 1 )")
     t = get(opts, :tests, nothing)
     if t === true
         push!(parts, "All Tests( 1 )")
@@ -387,14 +481,28 @@ function _run(::Val{:ControlChart}, dt::DataTable, roles::RoleSpec; level::Real 
     xcol = isempty(roles.x) ? nothing : roles.x[1]
     k = Float64(get(opts, :k, 3))
     k > 0 || throw(ArgumentError("K Sigma must be positive."))
+    any(dt.row_states.excluded) && (dt = subset_table(dt; rows = findall(!, dt.row_states.excluded)))
     chart = _cc_default_chart(dt, roles, opts)
     haskey(_CC_CHARTS, chart) || throw(ArgumentError("Unknown chart :$chart; available: " *
                                                        join(string.(sort!(collect(keys(_CC_CHARTS)))), ", ") * "."))
     lvl = Float64(level)
     root = _mv_by_root("Control Chart", dt, roles, sub -> begin
         kids = ReportNode[]
-        for y in roles.y, kind in _CC_CHARTS[chart]
-            push!(kids, _cc_chart_node(sub, y, xcol, kind, chart, opts, k, lvl))
+        for response in roles.y
+            col = column(sub, response)
+            spec = get_property(col, SpecLimits)
+            cap = get(opts, :capability, Dict{Symbol,Any}())
+            auto = get(opts, :auto_capability, true) && spec !== nothing &&
+                   (spec.lsl !== nothing || spec.usl !== nothing)
+            if chart in (:im, :imr) && get(opts, :phase, nothing) === nothing &&
+               get(cap, :sigma, :chart) === :chart && (auto || haskey(opts, :capability))
+                limits = _pc_resolve_limits(col, Dict{Symbol,Any}(cap))
+                push!(kids, _cc_individual_report(sub, response, xcol, chart, opts, k, lvl, limits))
+            else
+                for kind in _CC_CHARTS[chart]
+                    push!(kids, _cc_chart_node(sub, response, xcol, kind, chart, opts, k, lvl))
+                end
+            end
         end
         kids
     end)

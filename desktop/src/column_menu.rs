@@ -770,7 +770,7 @@ impl Dialog {
                     }
                 }
                 for (i, k) in ["lsl", "usl", "target"].iter().enumerate() {
-                    let value = if self.limits[i].trim().is_empty() {
+                    let value = if matches!(self.limits[i].trim(), "" | ".") {
                         Value::Null
                     } else {
                         native!(self.limits[i].trim().parse::<f64>().map_err(|_| {
@@ -1305,20 +1305,24 @@ impl Dialog {
                     }
                     _ => {
                         ui.add_enabled_ui(self.data_type == "Numeric", |ui| {
+                            ui.weak(t("Specification limits define acceptable values, not statistical control limits. Leave blank or enter . for no limit.",
+                                "规格限定义产品合格范围，不是统计控制限。留空或输入 . 表示不设置。"));
                             egui::Grid::new("column_spec_limits").show(ui, |ui| {
                                 for (i, label) in [
-                                    t("Lower limit", "下限"),
-                                    t("Upper limit", "上限"),
-                                    t("Target", "目标值"),
-                                ]
-                                .iter()
-                                .enumerate()
-                                {
-                                    ui.label(*label);
-                                    ui.text_edit_singleline(&mut self.limits[i]);
+                                    (0, t("Lower Spec Limit", "规格下限")),
+                                    (2, t("Target", "目标值")),
+                                    (1, t("Upper Spec Limit", "规格上限")),
+                                ] {
+                                    ui.label(label);
+                                    ui.add(egui::TextEdit::singleline(&mut self.limits[i]).hint_text("."));
                                     ui.end_row();
                                 }
                             });
+                            if let Some(values) = self.source[self.index]["attributes"]["forced_values"].as_array() {
+                                ui.collapsing(t("Forced Values (imported)", "强制值（导入）"), |ui| {
+                                    ui.label(values.iter().map(Value::to_string).collect::<Vec<_>>().join(", "));
+                                });
+                            }
                         });
                     }
                 }

@@ -180,6 +180,10 @@ function tokenize(src::AbstractString; newlines::Bool = false)
                 i = k + 1
             elseif j <= n && _isnamestart(cs[j])
                 name, k = _lexname(cs, j; script = newlines)
+                while newlines && k + 2 <= n && cs[k] == '.' && cs[k + 1] == ' ' && _isnamestart(cs[k + 2])
+                    suffix, k = _lexname(cs, k + 2; script = true)
+                    name *= ". " * suffix
+                end
                 push!(toks, Token(:colref, name, name, i))
                 i = k
             else

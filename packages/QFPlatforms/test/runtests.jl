@@ -539,6 +539,59 @@ _all_tables(node::ReportNode) =
         @test [c.text for c in imr.root.children] == ["Individual Measurement of y", "Moving Range of y"]
         @test plot(imr.root.children[1]).spec.data["ucl"][1] ≈ QFStats.individual_chart(vals).ucl[1]
         @test occursin("Chart Col( :y, Individual Measurement, Moving Range )", imr.script[1])
+        @testset "Tablet production: stable process with a lower specification" begin
+            dissolution = [
+                75.85, 73.77, 73.43, 72.86, 74.22, 69.46, 74.98, 75.03, 65.11, 72.19,
+                64.55, 73.64, 71.08, 71.26, 74.87, 67.84, 72.57, 75.28, 74.11, 64.15,
+                72.53, 68.63, 75.82, 74.93, 70.83, 80.03, 71.96, 65.67, 78.12, 74.05,
+                71.12, 73.30, 70.03, 71.77, 80.23, 75.87, 72.94, 72.44, 73.33, 78.89,
+                73.26, 72.50, 76.67, 74.08, 75.50, 74.60, 74.04, 70.56, 72.11, 73.44,
+                72.54, 73.66, 77.56, 66.34, 76.19, 71.27, 66.70, 71.51, 72.88, 71.50,
+                71.32, 66.84, 74.20, 71.89, 69.89, 79.07, 74.15, 67.88, 73.98, 75.08,
+                72.63, 70.68, 71.35, 70.76, 71.05, 75.55, 73.20, 77.37, 77.55, 80.13,
+                75.19, 74.82, 73.16, 71.95, 76.85, 70.34, 79.26, 71.35, 66.17, 68.14,
+            ]
+            tablets = DataTable("Tablet Production"; columns = [Column("Dissolution", dissolution;
+                properties = [SpecLimits(lsl = 70)])])
+            roles = RoleSpec(y = :Dissolution)
+            report = run_platform(:ControlChart, tablets, roles)
+            panel = only(report.root.children)
+            @test panel.text == "Individual & Moving Range chart of Dissolution"
+            charts = outline(panel, "Control Charts")
+            @test length(charts.children) == 2
+            @test !haskey(plot(first(charts.children)).spec.options, "lsl")
+            limits = outline(panel, "Dissolution Limit Summaries")
+            rows = first(limits.children).rows
+            @test Float64.(rows[1][2:4]) ≈ [62.36474, 72.86056, 83.35637] atol = 1e-5
+            @test Float64.(rows[2][2:4]) ≈ [0, 3.947753, 12.89546] atol = 1e-5
+            analysis = outline(limits, "Process Capability Analysis")
+            summary = Dict(first(row) => last(row) for row in only(_all_tables(outline(analysis, "Process Summary"))).rows)
+            @test summary["N"] == 90 && summary["LSL"] == 70 && !haskey(summary, "USL")
+            @test summary["Within Sigma"] ≈ 3.498605 atol = 1e-6
+            @test summary["Overall Sigma"] ≈ 3.512134 atol = 1e-6
+            @test summary["Stability Index"] ≈ 1.003867 atol = 1e-6
+            for (label, indices, expected) in [("Within", ["Cpk", "Cpl"], [0.273, 0.186, 0.357]),
+                                                ("Overall", ["Ppk", "Ppl"], [0.271, 0.191, 0.350])]
+                estimates = only(_all_tables(outline(analysis, "$label Sigma Capability"))).rows
+                @test first.(estimates) == indices
+                @test estimates[1][2:end] == estimates[2][2:end]
+                @test Float64.(estimates[1][2:end]) ≈ expected atol = 0.002
+            end
+            outside = only(_all_tables(outline(analysis, "Nonconformance"))).rows
+            @test first.(outside) == ["Below LSL", "Total Outside"]
+            @test outside[1][2:end] == outside[2][2:end]
+            @test Float64.(outside[1][2:end]) ≈ [15.5556, 20.6785, 20.7686] atol = 0.0001
+            @test plot(outline(analysis, "Histogram")).spec.options["lsl"] == 70
+            plain = run_platform(:ControlChart, tablets, roles; options = Dict(:auto_capability => false))
+            @test length(plain.root.children) == 2 && occursin("Auto Capability( 0 )", only(plain.script))
+            tablets.row_states.excluded[6] = true
+            override = run_platform(:ControlChart, tablets, roles; options = Dict(:chart => :im,
+                :capability => Dict(:lsl => 69, :usl => 80), :show_spec_limits => true))
+            single = plot(only(outline(only(override.root.children), "Control Charts").children)).spec
+            @test single.options["lsl"] == 69 && single.options["usl"] == 80
+            @test length(single.data["statistic"]) == 89
+            @test_throws ArgumentError QFStats.process_capability(dissolution; lsl = 70, sigma_df = 0)
+        end
         phr = run_platform(:ControlChart, cdt, RoleSpec(y = :y, x = :s); options = Dict(:phase => :ph))
         plim = _all_tables(outline(phr.root.children[1], "Limits"))[1]
         @test plim.columns == ["Phase", "Parameter", "Value"] && count(r -> r[2] == "Avg", plim.rows) == 2

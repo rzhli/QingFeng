@@ -113,6 +113,12 @@ _fig_ok(f) = f isa Figure && !isempty(f.content)
         @test _fig_ok(figure(PlotSpec(:histogram; data = Dict("values" => v)); title = "Distributions > y"))
         @test _fig_ok(figure(PlotSpec(:capability_histogram; data = Dict("values" => v),
                                       options = Dict("column" => "y", "lsl" => 1.0, "target" => 5.0, "usl" => 9.0))))
+        @test _fig_ok(figure(PlotSpec(:capability_histogram; data = Dict("values" => v),
+            options = Dict("column" => "y", "lsl" => 2.0, "within_sigma" => 1.4, "overall_sigma" => 1.6))))
+        @test _fig_ok(figure(PlotSpec(:control_chart; data = Dict("labels" => 1:10, "statistic" => v,
+            "center" => fill(3.6, 10), "lcl" => fill(1.0, 10), "ucl" => fill(6.2, 10),
+            "row_markers" => repeat([7, 3], 5), "row_colors" => repeat([3, 2], 5)),
+            options = Dict("kind" => "im", "ylabel" => "y", "lsl" => 2.0))))
         @test _fig_ok(figure(PlotSpec(:matched_pairs; data = Dict("mean" => collect(1.0:5.0), "diff" => [0.2, -0.1, 0.4, 0.3, 0.0],
                                       "mean_diff" => 0.16, "ci_low" => -0.05, "ci_high" => 0.37),
                                       options = Dict("x" => "before", "y" => "after"))))

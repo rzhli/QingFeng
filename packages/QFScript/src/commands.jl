@@ -959,6 +959,65 @@ function _cc_chart_token!(opts::Dict{Symbol,Any}, c)::Symbol
     throw(_unsupported("Control Chart", c))
 end
 
+function _cmd_control_chart_builder(::ScriptEnv, raw)
+    responses = Symbol[]
+    labels = Symbol[]
+    opts = Dict{Symbol,Any}(:chart => :imr)
+    limits = Dict{Symbol,Any}()
+    for part in raw
+        head = _chead(part)
+        if head === :variables
+            for role in _cargs(part)
+                if _chead(role) === :y
+                    append!(responses, _role_cols(role))
+                elseif _chead(role) === :time
+                    append!(labels, _role_cols(role))
+                else
+                    throw(_unsupported("Control Chart Builder", role))
+                end
+            end
+        elseif head === :showtwoshewhartcharts
+            opts[:chart] = _flag(part) ? :imr : :im
+        elseif head === :chart
+            for setting in _cargs(part)
+                kind = _chead(setting)
+                if kind === :addspeclimits
+                    specs = only(_cargs(setting))
+                    specs isa Expr && specs.head === :list || throw(_unsupported("Add Spec Limits", setting))
+                    for spec in specs.args
+                        key = _chead(spec)
+                        key in (:lsl, :usl, :target) || throw(_unsupported("Add Spec Limits", spec))
+                        limits[key] = _number(only(_cargs(spec)))
+                    end
+                elseif kind in (:points, :limits, :processcapabilityanalysis)
+                    for option in _cargs(setting)
+                        key = _chead(option)
+                        if kind === :points && key === :statistic && only(_cargs(option)) == "Individual"
+                            continue
+                        elseif kind === :limits && key === :sigma && only(_cargs(option)) == "Moving Range"
+                            continue
+                        elseif kind === :limits && key === :speclimits
+                            opts[:show_spec_limits] = _flag(option)
+                        elseif kind === :processcapabilityanalysis && key === :normalprobabilityplot
+                            opts[:normal_quantile_plot] = _flag(option)
+                        else
+                            throw(_unsupported("Control Chart Builder", option))
+                        end
+                    end
+                else
+                    throw(_unsupported("Control Chart Builder", setting))
+                end
+            end
+        elseif head in (:showcontrolpanel, :showlimitlabels)
+            _flag(part)
+        else
+            throw(_unsupported("Control Chart Builder", part))
+        end
+    end
+    isempty(limits) || (opts[:capability] = limits)
+    return (platform = :ControlChart, roles = RoleSpec(y = responses, x = labels), kwargs = (; options = opts))
+end
+
 function _cmd_control_chart(env::ScriptEnv, raw)
     ys = Symbol[]
     xs = Symbol[]
@@ -1011,6 +1070,12 @@ function _cmd_control_chart(env::ScriptEnv, raw)
             opts[:range_span] = _int(_cargs(c)[1])
         elseif h === :medianmovingrange
             opts[:median_moving_range] = _flag(c)
+        elseif h === :autocapability
+            opts[:auto_capability] = _flag(c)
+        elseif h === :showspeclimits
+            opts[:show_spec_limits] = _flag(c)
+        elseif h === :normalprobabilityplot
+            opts[:normal_quantile_plot] = _flag(c)
         elseif h === :alltests
             opts[:tests] = true
         elseif h !== nothing && startswith(String(h), "test") && all(isdigit, String(h)[5:end])
@@ -1817,6 +1882,7 @@ const _COMMANDS = Dict{Symbol,Function}(
     :matchedpairs => _cmd_matched_pairs,
     :fitmodel => _cmd_fit_model,
     :controlchart => _cmd_control_chart,
+    :controlchartbuilder => _cmd_control_chart_builder,
     :processcapability => _cmd_process_capability,
     :paretoplot => _cmd_pareto,
     :partition => _cmd_partition,

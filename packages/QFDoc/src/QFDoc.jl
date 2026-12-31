@@ -21,6 +21,7 @@ using UUIDs
 
 include("common.jl")
 include("journal.jl")
+include("journal_tables.jl")
 include("project.jl")
 include("workflow.jl")
 include("addin.jl")
@@ -28,7 +29,7 @@ include("app.jl")
 include("notebook.jl")
 
 export Journal, PictureNode, OpaqueNode, journal_text, journal_from_text,
-       save_journal, load_journal,
+       save_journal, load_journal, journal_catalog, journal_table,
        Project, ProjectTable, ProjectLayout, SplitterBox, TabBox, TabPageBox, OpaqueLayout,
        add_table!, project_script, project_from_text, save_project, load_project,
        Workflow, WorkflowStep, WorkflowAsset, WorkflowRefTable, WorkflowRefColumn,

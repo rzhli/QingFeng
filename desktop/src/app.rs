@@ -51,6 +51,9 @@ enum ReplaceChoice {
 }
 
 fn replaces_document(request: &Value) -> bool {
+    if request["op"] == "doc_journal" {
+        return request["action"] == "open_table";
+    }
     matches!(
         request["op"].as_str(),
         Some(
@@ -121,6 +124,9 @@ struct LauncherOptions {
     cc_on: String,
     cc_tests: bool,
     cc_oc_curve: bool,
+    cc_capability: bool,
+    cc_show_specs: bool,
+    cc_probability: bool,
     pc_lsl: String,
     pc_target: String,
     pc_usl: String,
@@ -155,6 +161,9 @@ impl Default for LauncherOptions {
             cc_on: "means".into(),
             cc_tests: false,
             cc_oc_curve: false,
+            cc_capability: true,
+            cc_show_specs: false,
+            cc_probability: false,
             pc_lsl: String::new(),
             pc_target: String::new(),
             pc_usl: String::new(),
@@ -1246,7 +1255,7 @@ impl Workbench {
                                 }
                             } else if event.op.starts_with("doc_") || event.op.starts_with("db_conn_") {
                                 if let Some(dialog) = &mut self.doc_dialog { dialog.receive(&event.op, &data); }
-                                if event.op == "db_conn_open" {
+                                if event.op == "db_conn_open" || data["opened_table"].as_str().is_some() {
                                     self.saved_path = None;
                                     self.dirty = true;
                                     self.show_view(Tab::Data);
@@ -1670,6 +1679,12 @@ impl Workbench {
             if let Err(error) = self.scripts.open(std::path::Path::new(&path)) {
                 self.error = error;
             }
+        } else if matches!(extension.as_str(), "jrn" | "qfjrn") {
+            let mut dialog = crate::documents::DocDialog::new(crate::documents::DocKind::Journal, "");
+            dialog.path = path.clone();
+            dialog.pending = true;
+            self.doc_dialog = Some(dialog);
+            self.submit(native!({"op":"doc_journal", "action":"load", "path":path}));
         } else if matches!(extension.as_str(), "xlsx" | "xlsm") {
             self.modal_view = self.tab;
             let dialog = crate::excel_import::ExcelImport::new(path, self.snapshot.table_generation);
@@ -2809,6 +2824,7 @@ impl Workbench {
                         let scripts = self.snapshot.table_scripts.clone();
                         let mut explicit_group_of: HashMap<String, String> = HashMap::new();
                         let mut explicit_group_members: HashMap<String, Vec<String>> = HashMap::new();
+                        let mut subgroups = HashMap::new();
                         for grp in &self.snapshot.script_groups {
                             if let Some(gname) = grp["name"].as_str().filter(|s| !s.is_empty()) {
                                 let members: Vec<String> = grp["items"]
@@ -2818,6 +2834,16 @@ impl Workbench {
                                     .filter_map(|v| v.as_str().map(str::to_owned))
                                     .collect();
                                 if !members.is_empty() {
+                                    if let Some(path) = grp["path"].as_array().filter(|path| path.len() > 1)
+                                        && let Some(parent) = path[0].as_str()
+                                        && self.snapshot.script_groups.iter().any(|group| group["name"] == parent)
+                                    {
+                                        let child = path[1..].iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" / ");
+                                        for name in members {
+                                            subgroups.insert(name, child.clone());
+                                        }
+                                        continue;
+                                    }
                                     for m in &members {
                                         explicit_group_of.insert(m.clone(), gname.to_owned());
                                     }
@@ -2953,8 +2979,23 @@ impl Workbench {
                                             .id_salt(("script_grp", &g))
                                             .default_open(true)
                                             .show(ui, |ui| {
-                                                for s in members {
-                                                    draw_script_row(ui, s, self.busy, &mut sel_script, &mut run_script_name);
+                                                let mut shown = HashSet::new();
+                                                for script in &members {
+                                                    if let Some(child) = subgroups.get(&script.name) {
+                                                        if !shown.insert(child) { continue; }
+                                                        let rows: Vec<_> = members.iter().filter(|row| subgroups.get(&row.name) == Some(child)).collect();
+                                                        let selected = rows.iter().filter(|row| sel_script.as_ref() == Some(&row.name)).count();
+                                                        egui::CollapsingHeader::new(format!("{child} ({}/{selected})", rows.len()))
+                                                            .id_salt(("script_subgroup", &g, child))
+                                                            .default_open(true)
+                                                            .show(ui, |ui| {
+                                                                for row in rows {
+                                                                    draw_script_row(ui, row, self.busy, &mut sel_script, &mut run_script_name);
+                                                                }
+                                                            });
+                                                    } else {
+                                                        draw_script_row(ui, script, self.busy, &mut sel_script, &mut run_script_name);
+                                                    }
                                                 }
                                             });
                                     }
@@ -3856,8 +3897,16 @@ impl Workbench {
                     .as_str()
                     .is_some_and(|g| !g.is_empty())
             });
-        let group_band = if show_header_groups { row_height - 4.0 } else { 0.0 };
-        let title_height = row_height + 5.0 + group_band;
+        let show_subgroups = show_header_groups && visible.iter().any(|&index| {
+            let attrs = &self.snapshot.column_options["attributes"][columns[index].name.as_str()];
+            attrs["group"].as_str().is_some() && attrs["subgroup"].as_str().is_some()
+        });
+        let show_column_tags = self.snapshot.table_options["header_tags"] != false && visible.iter().any(|&index| {
+            self.snapshot.column_options["attributes"][columns[index].name.as_str()]["tags"].as_array().is_some_and(|tags| !tags.is_empty())
+        });
+        let band_height = if show_header_groups { row_height - 4.0 } else { 0.0 };
+        let group_band = if show_subgroups { 2.0 * band_height } else { band_height };
+        let title_height = row_height + 5.0 + group_band + if show_column_tags { 14.0 } else { 0.0 };
         let header_height = title_height + crate::table_statistics::extra_height(ui,self.show_graphs,self.show_stats);
         let body_height = (ui.available_height() - header_height).max(1.0);
         let last_page = !filtered && page.offset + page.rows.len() >= page.total;
@@ -3949,6 +3998,7 @@ impl Workbench {
                     }
                 }
                 let mut group_spans: Vec<(String, egui::Rect)> = Vec::new();
+                let mut subgroup_spans: Vec<(String, egui::Rect)> = Vec::new();
                 table.header(header_height, |mut header| {
                     header.col(|ui| {crate::column_menu::cell_ui(ui,viewport_left,true,frozen_right,|ui| {
                         paint_grid_cell(ui,true,false);
@@ -3989,14 +4039,18 @@ impl Workbench {
                             if show_header_groups && let Some(name) = self.snapshot.column_options["attributes"][col.name.as_str()]["group"]
                                 .as_str().filter(|name| !name.is_empty())
                             {
-                                let cell = egui::Rect::from_min_max(full.min, rect.right_top())
-                                    .intersect(ui.clip_rect()).intersect(header_painter.clip_rect());
-                                if cell.is_positive() {
-                                    match group_spans.last_mut() {
+                                let subgroup = self.snapshot.column_options["attributes"][col.name.as_str()]["subgroup"].as_str();
+                                for (caption, top, spans) in [(Some(name), full.top(), &mut group_spans),
+                                    (subgroup, full.top() + band_height, &mut subgroup_spans)] {
+                                    let Some(name) = caption else { continue; };
+                                    let cell = egui::Rect::from_min_size(egui::pos2(full.left(), top), egui::vec2(full.width(), band_height))
+                                        .intersect(ui.clip_rect()).intersect(header_painter.clip_rect());
+                                    if !cell.is_positive() { continue; }
+                                    match spans.last_mut() {
                                         Some((previous, span)) if previous.as_str() == name && (span.right() - cell.left()).abs() < 0.5 => {
                                             span.max.x = cell.right();
                                         }
-                                        _ => group_spans.push((name.to_owned(), cell)),
+                                        _ => spans.push((name.to_owned(), cell)),
                                     }
                                 }
                             }
@@ -4087,6 +4141,9 @@ impl Workbench {
                             let attrs=&self.snapshot.column_options["attributes"][col.name.as_str()];
                             let mut tags=String::new();
                             if self.snapshot.table_options["header_tags"]!=false {
+                                if let Some(labels) = attrs["tags"].as_array() {
+                                    tags.push_str(&labels.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
+                                }
                                 for (key,label) in [("label","L"),("frozen","▣"),("excluded","E"),("marker","M")] {
                                     if attrs[key]==true {tags.push_str(label);tags.push(' ');}
                                 }
@@ -4141,7 +4198,7 @@ impl Workbench {
                         });});
                     }
                     let border = egui::Stroke::new(1.0_f32, Color32::from_gray(190));
-                    for (name, span) in group_spans {
+                    for (name, span) in group_spans.into_iter().chain(subgroup_spans) {
                         let painter = header_painter.with_clip_rect(span);
                         painter.rect_filled(span, 0.0, Color32::from_gray(245));
                         painter.hline(span.x_range(), span.bottom() - 0.5, border);
@@ -5389,6 +5446,23 @@ impl Workbench {
                                         }
                                     }
                                 });
+                                if matches!(opts.cc_chart.as_str(), "auto" | "imr" | "im") && opts.cc_phase.is_empty() {
+                                    ui.checkbox(&mut opts.cc_capability, t("Process capability for individual charts", "单值图附带过程能力分析"));
+                                    if opts.cc_capability {
+                                        ui.weak(t("Blank limits use each column's Spec Limits. Without LSL or USL, only charts are shown.",
+                                            "留空时读取各列的规格限。没有下限或上限时只显示控制图。"));
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (label, value) in [("LSL", &mut opts.pc_lsl), (t("Target", "目标"), &mut opts.pc_target), ("USL", &mut opts.pc_usl)] {
+                                                ui.label(label);
+                                                ui.add(egui::TextEdit::singleline(value).hint_text(".").desired_width(65.0));
+                                            }
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.checkbox(&mut opts.cc_show_specs, t("Show spec limits", "显示规格线"));
+                                            ui.checkbox(&mut opts.cc_probability, t("Normal probability plot", "正态概率图"));
+                                        });
+                                    }
+                                }
                             } else if launcher.platform == "ProcessCapability" {
                                 ui.separator();
                                 ui.strong(t("Spec Limits (optional override)", "规格限（可选覆盖）"));
@@ -5529,6 +5603,16 @@ impl Workbench {
                         _ => {}
                     }
                     if o.cc_tests && o.cc_chart != "cusum" { map["tests"] = native!(true); }
+                    if matches!(o.cc_chart.as_str(), "auto" | "imr" | "im") && o.cc_phase.is_empty() {
+                        map["auto_capability"] = native!(o.cc_capability);
+                        if o.cc_capability {
+                            map["show_spec_limits"] = native!(o.cc_show_specs);
+                            map["normal_quantile_plot"] = native!(o.cc_probability);
+                            for (key, value) in [("lsl", &o.pc_lsl), ("target", &o.pc_target), ("usl", &o.pc_usl)] {
+                                if !matches!(value.trim(), "" | ".") { map[key] = native!(value.clone()); }
+                            }
+                        }
+                    }
                     if o.cc_oc_curve && matches!(o.cc_chart.as_str(), "auto" | "xbar_r" | "xbar_s" | "xbar" | "p" | "np" | "c" | "u") {
                         map["oc_curve"] = native!(true);
                     }
@@ -6733,7 +6817,11 @@ impl Workbench {
             let mut keep = true;
             let mut req = None;
             let id = egui::ViewportId::from_hash_of(("doc_os_win", dialog.kind as u8));
-            let title = format!("{} - QingFeng", dialog.kind.title());
+            let title = if dialog.kind == crate::documents::DocKind::Journal {
+                format!("{} - QingFeng", dialog.title)
+            } else {
+                format!("{} - QingFeng", dialog.kind.title())
+            };
             ctx.show_viewport_immediate(
                 id,
                 egui::ViewportBuilder::default()
@@ -7183,7 +7271,29 @@ fn render_nodes(
                 .show_background(true)
                 .default_open(default_open)
                 .show(ui, |ui| {
-                    render_nodes(ui, report_seq, nodes, paths, textures, tools, i + 1, next, missing_plots)
+                    let (pairs, left_width) = match node.meta["layout"].as_str() {
+                        Some("control_capability") if ui.clip_rect().width() >= 1050.0 => (1, 390.0),
+                        Some("capability") if ui.clip_rect().width() >= 620.0 => (2, 295.0),
+                        _ => (0, 0.0),
+                    };
+                    let mut child = i + 1;
+                    for _ in 0..pairs {
+                        if child >= next { break; }
+                        let right = subtree_end(nodes, child, next);
+                        if right >= next { break; }
+                        let after = subtree_end(nodes, right, next);
+                        ui.horizontal_top(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(left_width * tools.zoom.max(1.0));
+                                render_nodes(ui, report_seq, nodes, paths, textures, tools, child, right, missing_plots);
+                            });
+                            ui.vertical(|ui| {
+                                render_nodes(ui, report_seq, nodes, paths, textures, tools, right, after, missing_plots);
+                            });
+                        });
+                        child = after;
+                    }
+                    render_nodes(ui, report_seq, nodes, paths, textures, tools, child, next, missing_plots);
                 });
             i = next;
             continue;
@@ -7264,11 +7374,12 @@ fn render_nodes(
                 ui.add_space(10.0);
             }
             "plot" => {
+                let plot_width = node.meta["display_width"].as_f64().unwrap_or(650.0) as f32 * tools.zoom;
                 if crate::interactive_plot::show(
                     ui,
                     ui.id().with(("iplot", report_seq, node.id)),
                     &node.meta,
-                    (650.0 * tools.zoom).max(280.0),
+                    plot_width.max(280.0),
                 ) {
                     i += 1;
                     continue;
@@ -7277,7 +7388,7 @@ fn render_nodes(
                     if let Some(path) = paths.get(plot_idx) {
                         if path.is_empty() {
                             missing_plots.push(plot_idx);
-                            let (rect, _) = ui.allocate_exact_size(egui::vec2(300.0, 200.0), egui::Sense::hover());
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(plot_width.min(300.0), 200.0), egui::Sense::hover());
                             ui.painter().rect_filled(rect, 3.0, ui.visuals().faint_bg_color);
                             ui.painter().rect_stroke(
                                 rect,
@@ -7316,11 +7427,10 @@ fn render_nodes(
                         }
                         match &textures[path] {
                             Ok(texture) => {
-                                let max_w = 650.0 * tools.zoom;
                                 let img = ui.add(
                                     egui::Image::new(texture)
                                         .fit_to_original_size(tools.zoom)
-                                        .max_width(max_w),
+                                        .max_width(plot_width),
                                 );
                                 tools.interact_plot(ui, img.rect, plot_idx);
                             }
@@ -8065,6 +8175,26 @@ mod tests {
             snapshot: None,
             data: None,
         }
+    }
+
+    #[test]
+    fn opening_journal_is_read_only_but_importing_a_table_requires_confirmation() {
+        let (mut app, requests, _events) = workbench();
+        app.dirty = true;
+        app.open_path("/data/课程.JRN".into());
+        let load = requests.try_recv().unwrap();
+        assert_eq!(load["op"], "doc_journal");
+        assert_eq!(load["action"], "load");
+        assert!(app.confirm_replace.is_none() && app.doc_dialog.is_some());
+        app.busy = false;
+        let open = native!({"op":"doc_journal", "action":"open_table", "catalog_id":1, "table":2});
+        app.submit(open.clone());
+        assert_eq!(app.confirm_replace.as_ref(), Some(&open));
+        app.resolve_replace(ReplaceChoice::Cancel);
+        assert!(app.dirty && requests.try_recv().is_err());
+        app.submit(open.clone());
+        app.resolve_replace(ReplaceChoice::Discard);
+        assert_eq!(requests.try_recv().unwrap(), open);
     }
 
     #[test]

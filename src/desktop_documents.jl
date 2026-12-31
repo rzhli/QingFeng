@@ -6,6 +6,14 @@ function _doc_call(name::Symbol, args...; kwargs...)
     return _optional_call(:QFDoc, name, args...; kwargs...)
 end
 
+const _DESKTOP_JOURNAL = Ref((id = 0, path = "", sources = String[]))
+
+function _desktop_external_journal(path)
+    header = "// QingFeng journal"
+    return lowercase(splitext(path)[2]) == ".jrn" && isfile(path) &&
+        open(io -> String(read(io, sizeof(header))) != header, path)
+end
+
 function _desktop_documents(request::AbstractDict, operation::String)
     action = lowercase(strip(_desktop_string(request, "action")))
 
@@ -26,8 +34,22 @@ function _desktop_documents(request::AbstractDict, operation::String)
             else
                 throw(ArgumentError("No open report or data table to add to the journal."))
             end
+        elseif action == "open_table"
+            catalog = _DESKTOP_JOURNAL[]
+            _desktop_integer(request, "catalog_id") == catalog.id ||
+                throw(ArgumentError("The journal changed. Reload it before opening a table."))
+            index = _desktop_integer(request, "table"; min = 1, max = length(catalog.sources))
+            table = _doc_call(:journal_table, catalog.sources[index])
+            table.metadata["source_kind"] = "JMP Journal"
+            table.metadata["source_path"] = catalog.path
+            SESSION[] = Session(table, table.name, String[])
+            _DESKTOP_OFFSET[] = 0
+            _desktop_clear_report!()
+            return Dict{String,Any}("opened_table" => table.name, "rows" => n_rows(table), "columns" => n_cols(table))
         elseif action == "save"
             path = abspath(expanduser(url_to_path(_desktop_string(request, "path"))))
+            _desktop_external_journal(path) &&
+                throw(ArgumentError("Save as .qfjrn instead of overwriting an imported journal."))
             title = _desktop_string(request, "title"; default = "Journal")
             raw_items = get(request, "items", Any[])
             nodes = ReportNode[]
@@ -43,6 +65,13 @@ function _desktop_documents(request::AbstractDict, operation::String)
         elseif action == "load"
             path = abspath(expanduser(url_to_path(_desktop_string(request, "path"))))
             isfile(path) || throw(ArgumentError("Journal file not found: $path"))
+            if _desktop_external_journal(path)
+                catalog = _doc_call(:journal_catalog, path)
+                catalog_id = _DESKTOP_JOURNAL[].id + 1
+                _DESKTOP_JOURNAL[] = (id = catalog_id, path = path, sources = catalog.sources)
+                return Dict{String,Any}("path" => path, "title" => splitext(basename(path))[1],
+                    "catalog_id" => catalog_id, "entries" => catalog.entries)
+            end
             j = _doc_call(:load_journal, path)
             items = Dict{String,Any}[]
             for node in j.items

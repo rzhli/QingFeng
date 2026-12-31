@@ -37,6 +37,7 @@ end
 # d2 = E[R], d3 = √Var(R) of the range of n standard normals (Tippett).
 function _range_constants(n::Integer)
     n >= 2 || throw(ArgumentError("Range constants need a span of at least 2."))
+    n == 2 && return (2 / sqrt(pi), sqrt(2 - 4 / pi))
     haskey(_CC_RANGE, Int(n)) && return _CC_RANGE[Int(n)]
     h = 0.005
     xs = collect(-7.0:h:7.0)

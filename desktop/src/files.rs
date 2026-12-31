@@ -205,12 +205,12 @@ impl FilePicker {
                 filters.insert(
                     0,
                     (
-                        t("Data and scripts", "数据与脚本").into(),
+                        t("Data, journals and scripts", "数据、记录与脚本").into(),
                         filters[0]
                             .1
                             .iter()
                             .cloned()
-                            .chain(["*.jl".into(), "*.jsl".into()])
+                            .chain(["*.jl".into(), "*.jsl".into(), "*.jrn".into(), "*.qfjrn".into()])
                             .collect(),
                     ),
                 );
@@ -218,6 +218,7 @@ impl FilePicker {
                     t("Scripts", "脚本").into(),
                     vec!["*.jl".into(), "*.jsl".into()],
                 ));
+                filters.push((t("Journals", "记录").into(), vec!["*.jrn".into(), "*.qfjrn".into()]));
                 filters.push((t("All files", "所有文件").into(), vec!["*".into()]));
             }
             filters
@@ -428,8 +429,8 @@ impl FilePicker {
                     ));
                 } else {
                     ui.weak(t(
-                        "Tables: .qf, .jmp, .csv, .txt, .tsv, .xlsx, .sqlite, .h5 · Scripts: .jl, .jsl",
-                        "数据表：.qf, .jmp, .csv, .txt, .tsv, .xlsx, .sqlite, .h5 · 脚本：.jl, .jsl",
+                        "Tables: .qf, .jmp, .csv, .txt, .tsv, .xlsx, .sqlite, .h5 · Journals: .jrn, .qfjrn · Scripts: .jl, .jsl",
+                        "数据表：.qf, .jmp, .csv, .txt, .tsv, .xlsx, .sqlite, .h5 · 记录：.jrn, .qfjrn · 脚本：.jl, .jsl",
                     ));
                 }
                 if !self.error.is_empty() {

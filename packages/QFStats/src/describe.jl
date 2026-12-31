@@ -542,14 +542,15 @@ end
 
 """
     process_capability(values; lsl = nothing, usl = nothing, target = nothing, sigma = nothing,
-                       level = 0.95) -> ProcessCapability
+                       level = 0.95, sigma_df = nothing) -> ProcessCapability
     process_capability(dt, name; kw...) -> ProcessCapability
 
 Capability of a normal process against the specification limits; `sigma`
-replaces the sample standard deviation when the process sigma is known.
+replaces the sample standard deviation. `sigma_df` supplies the effective
+degrees of freedom for intervals based on an estimated process sigma.
 """
 function process_capability(values::AbstractVector; lsl = nothing, usl = nothing, target = nothing,
-                            sigma = nothing, level::Real = 0.95)
+                            sigma = nothing, level::Real = 0.95, sigma_df = nothing)
     level = _check_level(level)
     (lsl === nothing && usl === nothing) && throw(ArgumentError("Capability analysis needs a lower or an upper specification limit."))
     x = _finite(values)
@@ -569,7 +570,8 @@ function process_capability(values::AbstractVector; lsl = nothing, usl = nothing
     cp = (isfinite(L) && isfinite(U)) ? (U - L) / (6s) : NaN
     cpk = isfinite(cpl) && isfinite(cpu) ? min(cpl, cpu) : (isfinite(cpl) ? cpl : cpu)
     cpm = (isfinite(cp) && isfinite(T)) ? (U - L) / (6 * sqrt(s^2 + (m - T)^2)) : NaN
-    df = n - 1
+    df = sigma_df === nothing ? n - 1 : Float64(sigma_df)
+    isfinite(df) && df > 0 || throw(ArgumentError("Sigma degrees of freedom must be positive."))
     cp_lo = isfinite(cp) ? cp * sqrt(Distributions.quantile(Distributions.Chisq(df), α / 2) / df) : NaN
     cp_hi = isfinite(cp) ? cp * sqrt(Distributions.quantile(Distributions.Chisq(df), 1 - α / 2) / df) : NaN
     half = isfinite(cpk) ? z * sqrt(1 / (9n) + cpk^2 / (2df)) : NaN
