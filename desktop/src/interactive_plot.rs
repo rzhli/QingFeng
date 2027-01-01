@@ -36,7 +36,7 @@ enum EditTarget {
     YLabel,
 }
 
-fn read_f64_vec(v: &Value) -> Vec<f64> {
+pub(crate) fn read_f64_vec(v: &Value) -> Vec<f64> {
     v.as_array()
         .map(|arr| {
             arr.iter()
@@ -68,7 +68,7 @@ fn read_str_vec(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn data_bounds(vals: &[f64], extra: &[f64]) -> (f64, f64) {
+pub(crate) fn data_bounds(vals: &[f64], extra: &[f64]) -> (f64, f64) {
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
     for &v in vals.iter().chain(extra.iter()) {
@@ -106,7 +106,7 @@ fn read_range(v: &Value) -> Option<(f64, f64)> {
     }
 }
 
-fn nice_ticks(min: f64, max: f64, target_count: usize) -> Vec<f64> {
+pub(crate) fn nice_ticks(min: f64, max: f64, target_count: usize) -> Vec<f64> {
     if !min.is_finite() || !max.is_finite() || max <= min {
         return vec![];
     }
@@ -140,7 +140,7 @@ fn nice_ticks(min: f64, max: f64, target_count: usize) -> Vec<f64> {
     ticks
 }
 
-fn format_tick(v: f64) -> String {
+pub(crate) fn format_tick(v: f64) -> String {
     if !v.is_finite() {
         return String::new();
     }

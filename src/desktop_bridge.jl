@@ -18,7 +18,7 @@ const _DESKTOP_OPERATIONS = Set((
     "formula_source", "formula_preview", "formula_apply",
     "init", "refresh", "page", "open", "save", "export", "revert", "sample", "new", "close", "set_cell",
     "recent_remove",
-    "launch", "oc_curve", "sample_size_explorer", "compare_designs",
+    "launch", "control_chart_preview", "oc_curve", "sample_size_explorer", "compare_designs",
     "find_cell", "replace_cells", "paste_cells", "rename_table", "save_report_script",
     "import_multiple_scan", "import_multiple_run", "publish_to_file", "custom_design_covariates",
     "query_history", "scripting_index", "debug_script_step", "combine_windows", "move_to_project", "sample_folder_info",
@@ -411,7 +411,24 @@ function _desktop_launch_options(platform::Symbol, table::DataTable, raw)
     return options, level
 end
 
-function _desktop_launch(request::AbstractDict)
+function _desktop_control_preview(report::AnalysisReport)
+    panels = Any[]
+    grouped = !isempty(report.input[:By])
+    for group in (grouped ? report.root.children : (report.root,))
+        plots = _collect_plot_nodes!(Tuple{String,PlotSpec}[], group, String[])
+        for (_, spec) in plots
+            spec.kind in (:control_chart, :cusum) || continue
+            data = copy(spec.data)
+            for key in ("labels", "phase")
+                data[key] = String[value === nothing || ismissing(value) ? "" : string(value) for value in data[key]]
+            end
+            push!(panels, Dict("group" => grouped ? group.text : "", "data" => data, "options" => spec.options))
+        end
+    end
+    return Dict("table_generation" => _DESKTOP_TABLE_GENERATION[], "chart" => String(report.input[:chart]), "panels" => panels)
+end
+
+function _desktop_launch(request::AbstractDict; preview::Bool = false)
     name = _desktop_string(request, "platform")
     platform = Symbol(name)
     platform in platform_names() || throw(ArgumentError("Unknown platform '$name'."))
@@ -420,7 +437,9 @@ function _desktop_launch(request::AbstractDict)
     all(k -> k in _DESKTOP_ROLES, keys(raw)) ||
         throw(ArgumentError("Unknown role; expected y, x, by, weight, freq or group."))
     slots = Dict(String(slot.key) => slot for slot in platform_roles(platform))
-    table = require_table(SESSION[])
+    preview && platform !== :ControlChart && throw(ArgumentError("Only Control Chart supports this preview."))
+    bound = preview || (platform === :ControlChart && haskey(request, "table_generation"))
+    table = bound ? _desktop_current_table(request) : require_table(SESSION[])
     values = Dict{Symbol,Vector{Symbol}}()
     for key in _DESKTOP_ROLES
         names = _desktop_names(raw, key; default = String[])
@@ -447,6 +466,17 @@ function _desktop_launch(request::AbstractDict)
     isempty(options) || (kw[:options] = options)
     level === nothing || (kw[:level] = level)
     report = run_platform(platform, table, roles; kw...)
+    preview && return _desktop_control_preview(report)
+    if platform === :ControlChart && haskey(request, "display")
+        display = request["display"]
+        display isa AbstractDict || throw(ArgumentError("'display' must be an object."))
+        for (_, spec) in _collect_plot_nodes!(Tuple{String,PlotSpec}[], report.root, String[])
+            spec.kind in (:control_chart, :cusum) || continue
+            for key in ("show_points", "connect_line")
+                haskey(display, key) && (spec.options[key] = _desktop_boolean(display, key))
+            end
+        end
+    end
     _record_report!(SESSION[], report)
     return "Completed $(platform_display_name(platform))."
 end
@@ -957,6 +987,11 @@ commas and Unicode in names are preserved. Rows are 1-based, page offsets
 are 0-based, and page limits are 1–500. Calls serialize access to the single
 session, even if multiple Julia tasks call this function.
 
+`control_chart_preview` takes the `ControlChart` launch fields and a current
+`table_generation`. It returns `data:{table_generation,chart,panels}` without
+recording a launch or changing the active report. Each panel contains the
+group title, plot data and options, with labels and phases converted to text.
+
 Returns native records `{ok, message, snapshot}` or `{ok:false, message, error,
 snapshot?}`. `column_stats` returns `data:{name,kind,stats}`;
 `database_tables` returns `data:{path,tables}` without changing the document;
@@ -1001,6 +1036,7 @@ function desktop_dispatch(request)
                 operation == "database_tables" ? "Found $(length(value["tables"])) SQLite table(s)." :
                 operation == "run_julia_script" ? "Julia script completed." :
                 operation == "table_summary" ? "Header summary ready." :
+                operation == "control_chart_preview" ? "Control chart preview ready." :
                 operation == "row_statistics_preview" ? "Row statistics preview ready." :
                 operation == "row_statistics_apply" ? "Created formula column $(value["name"])." :
                 operation == "row_filter_preview" ? "Matched $(value["matched_count"]) of $(value["total_rows"]) row(s)." :
@@ -1021,6 +1057,7 @@ function desktop_dispatch(request)
             # Width scans do not change the page, row states or report. Avoid
             # retransmitting the whole visible table for each column batch.
             operation in ("column_width_values", "table_filter", "table_summary", "row_statistics_preview", "formula_source", "formula_preview", "fit_model_profile", "fit_model_optimize", "fit_model_compare_opt", "fit_model_validation", "render_report_plots", "bo_autoselect", "bo_custom_add", "bo_add_profiler_point", "bo_batch_remove", "bo_batch_clear", "bo_sort_candidates", "bo_profile_update", "bo_customizer_profile") ||
+                operation == "control_chart_preview" ||
                 (operation == "data_filter" && get(parsed, "action", "read") == "read") ||
                 (operation == "row_editor" && !value["changed"]) || (response["snapshot"] = _desktop_snapshot())
             value isa AbstractDict && (response["data"] = value)
@@ -1032,6 +1069,7 @@ function desktop_dispatch(request)
                 (response["data"] = Dict{String,Any}("output" => err.output, "result" => ""))
             err isa _DesktopDialogRestoreError &&
                 (response["data"] = Dict{String,Any}("dialog" => "custom_design"))
+            request isa AbstractDict && get(request, "op", nothing) === "control_chart_preview" && return _desktop_native(response)
             try
                 response["snapshot"] = _desktop_snapshot()
             catch

@@ -502,7 +502,26 @@ Across Groups, Test Rate Within Groups.
   Per Unit with a constant sample size); with X groupings one outline per
   combination ("line=L1") in the pooled cause order and the "Pooled Total
   Sample Size" text.
-* Not implemented (reference-present, pending): Control Chart Builder, Laney
+* Desktop **Control Chart Builder** opens a separate window. Drag a continuous
+  column onto the canvas to set or replace Y; double-click a column or drop it
+  on **New Y Chart** to append another response. **Phase** splits the series,
+  **By** adds separate groups, and **Time** and **Subgroup** are alternative
+  assignments to the single X role. Auto uses Time as individual observation
+  labels; repeated subgroups or a constant sample size above one select XBar/R.
+  **Chart Options** exposes the same settings as the preset dialogs. The
+  `control_chart_preview` operation runs the existing platform on the full
+  table, ignoring excluded rows, without recording a script or replacing the
+  current report. **Done** publishes the analysis. Closing discards the draft.
+  The preset menu entries still open their individual launch dialogs.
+* Static reference: Zword on the Windows JMP 19 executable (SHA-256 prefix
+  `ac10a03aba21eab6`). The instructions at `0x1400d769b` (`488d057e517106`)
+  and `0x1400d78a2` (`488d0557507106`) reference examples for continuous Y
+  and subgroup assignment respectively. `0x1412b2813` (`488d05e68f5305`)
+  references the phase box name, and `0x141358640` (`488d05e9b34905`)
+  references the reset action name. Instruction decoding was complete at
+  these sites; function analysis was partial. The independent window layout
+  and drop targets follow the supplied screenshot, not recovered source code.
+* Not implemented (reference-present, pending): Laney
   P' / U', Rare Event (G / T) charts, Multivariate Control Chart, Variability
   Chart, alpha-based limits, CUSUM ARL and the V-mask geometry, Get / Save
   Limits and the Sigma / Limits column properties, Alarm Script, OC curves for

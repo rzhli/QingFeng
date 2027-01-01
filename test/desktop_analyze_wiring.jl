@@ -123,6 +123,48 @@
         @test !r_bad["ok"]
     end
 
+    @testset "Control Chart Builder previews use the full table without publishing a report" begin
+        QingFeng.SESSION[] = Session(dt, "AnalyzeWire", String[])
+        previous = QingFeng.LAST_REPORT[]
+        snapshot = QingFeng.desktop_dispatch(Dict("op" => "refresh", "limit" => 3))["snapshot"]
+        generation = snapshot["table_generation"]
+        request = Dict{String,Any}("op" => "control_chart_preview", "platform" => "ControlChart",
+            "table_generation" => generation, "roles" => Dict("y" => ["Before"]),
+            "options" => Dict("chart" => "auto"))
+        preview = QingFeng.desktop_dispatch(request)
+        @test preview["ok"] && !haskey(preview, "snapshot")
+        @test preview["data"]["chart"] == "imr"
+        individual, ranges = preview["data"]["panels"]
+        @test individual["data"]["statistic"] == column(dt, :Before).data
+        @test ranges["data"]["statistic"][2:end] ≈ abs.(diff(column(dt, :Before).data))
+        @test all(isfinite, individual["data"]["ucl"])
+
+        grouped = merge(request, Dict("roles" => Dict("y" => ["Before"], "x" => ["Grp"])))
+        result = QingFeng.desktop_dispatch(grouped)["data"]
+        @test result["chart"] == "xbar_r"
+        @test result["panels"][1]["data"]["labels"] == ["G1", "G2", "G3", "G4", "G5"]
+        @test result["panels"][1]["data"]["statistic"][1] ≈ 11.0
+        phased = QingFeng.desktop_dispatch(merge(request, Dict("options" => Dict("phase" => "Phase"))))
+        @test phased["data"]["panels"][1]["data"]["phase"] == column(dt, :Phase).data
+        multiple = QingFeng.desktop_dispatch(merge(request,
+            Dict("roles" => Dict("y" => ["Before", "After"], "by" => ["Phase"]))))["data"]["panels"]
+        @test length(multiple) == 8 && multiple[1]["group"] != multiple[5]["group"]
+        for invalid in (Dict("table_generation" => generation + 1), Dict("roles" => Dict("y" => ["Cat"])),
+                        Dict("platform" => "Distribution"), Dict("options" => Dict("k" => "-1")))
+            @test !QingFeng.desktop_dispatch(merge(request, invalid))["ok"]
+        end
+        @test QingFeng.LAST_REPORT[] === previous
+        @test isempty(QingFeng.SESSION[].script)
+        completed = QingFeng.desktop_dispatch(merge(request, Dict{String,Any}("op" => "launch",
+            "display" => Dict("connect_line" => false, "show_points" => true))))
+        @test completed["ok"]
+        @test length(QingFeng.SESSION[].script) == 1
+        published = QingFeng.LAST_REPORT[].root.children[1].children[1].spec
+        @test !published.options["connect_line"] && published.options["show_points"]
+        @test published.data["statistic"] == individual["data"]["statistic"]
+        QingFeng.desktop_dispatch(Dict("op" => "refresh", "limit" => 100))
+    end
+
     @testset "Standalone OC Curves via desktop_dispatch" begin
         # Works with no open data table.
         QingFeng.SESSION[] = Session()

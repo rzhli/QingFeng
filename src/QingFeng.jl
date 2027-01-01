@@ -1265,6 +1265,7 @@ merge!(_DESKTOP_OP_HANDLERS, Dict{String,Function}(
     "close"                  => _op_close,
     "set_cell"               => _op_set_cell,
     "launch"                 => _op_launch,
+    "control_chart_preview"  => (req, _) -> _desktop_launch(req; preview = true),
     "oc_curve"               => _op_oc_curve,
     "sample_size_explorer"   => _op_sample_size_explorer,
     "compare_designs"        => _op_compare_designs,

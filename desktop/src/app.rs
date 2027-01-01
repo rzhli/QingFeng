@@ -29,6 +29,8 @@ const TABLE_ROW_GUTTER: f32 = 46.0;
 
 include!("table_commands.rs");
 include!("menu_tree.rs");
+#[path = "control_chart_builder.rs"]
+mod control_chart_builder;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Tab {
@@ -106,6 +108,7 @@ impl HeaderDrag {
         (self.first.min(self.last)..=self.first.max(self.last)).contains(&index)
     }
 }
+#[derive(Clone, PartialEq)]
 struct LauncherOptions {
     cc_chart: String,
     cc_k: String,
@@ -285,6 +288,7 @@ pub struct Workbench {
     last_platform: Option<String>,
     last_roles: BTreeMap<String, Vec<String>>,
     last_launch_request: Option<Value>,
+    last_control_setup: Option<control_chart_builder::Setup>,
     arrange_selected: HashSet<crate::window_list::Target>,
     excel_import: Option<crate::excel_import::ExcelImport>,
     filter: String,
@@ -300,6 +304,7 @@ pub struct Workbench {
     samples_open: bool,
     about_open: bool,
     launcher: Option<Launcher>,
+    control_builder: Option<control_chart_builder::Builder>,
     picker: Option<FilePicker>,
     picker_script: bool,
     picker_export: bool,
@@ -541,6 +546,7 @@ impl Workbench {
             last_platform: None,
             last_roles: BTreeMap::new(),
             last_launch_request: None,
+            last_control_setup: None,
             arrange_selected: HashSet::new(),
             excel_import: None,
             filter: String::new(),
@@ -555,6 +561,7 @@ impl Workbench {
             samples_open: false,
             about_open: false,
             launcher: None,
+            control_builder: None,
             picker: None,
             picker_script: false,
             picker_export: false,
@@ -673,6 +680,9 @@ impl Workbench {
     fn clear_pending(&mut self) {
         for request in self.pending.drain(..) {
             if request["op"] == "table_summary" { self.header_summary.dirty = true; }
+            if request["op"] == "control_chart_preview" {
+                if let Some(builder) = &mut self.control_builder { builder.invalidate(); }
+            }
             if let Some(id) = request["script_document"].as_u64() {
                 self.scripts.complete(id, String::new(),
                     t("The queued run was cancelled. Run it again when ready.", "排队的运行已取消，可在就绪后重新运行。").into());
@@ -767,6 +777,13 @@ impl Workbench {
                 self.dirty = true;
             }
             let completed = self.active_request.take();
+            if event.op == "control_chart_preview" {
+                if let Some(builder) = &mut self.control_builder {
+                    builder.receive(event.result, self.snapshot.table_generation);
+                }
+                self.status = t("Ready", "就绪").into();
+                continue;
+            }
             if event.op == "table_summary" {
                 let current = self.summary_query();
                 match event.result {
@@ -895,6 +912,8 @@ impl Workbench {
                         self.saved_path = None;
                         self.row_filter = None;
                         self.data_filter = None;
+                        self.control_builder = None;
+                        self.last_control_setup = None;
                         self.table_filter = None;
                         self.row_editor = None;
                         self.evaluate_design = None;
@@ -912,7 +931,7 @@ impl Workbench {
                         self.column_stats = Value::Null;
                         self.edit = None;
                         self.after_edit = None;
-                        self.pending.retain(|request| request["op"] != "data_filter");
+                        self.pending.retain(|request| !matches!(request["op"].as_str(), Some("data_filter" | "control_chart_preview")));
                     }
                     if let Some(id) = completed
                         .as_ref()
@@ -1465,6 +1484,14 @@ impl Workbench {
                         } else if reply.ok && (event.op != "column_menu" || column_menu_changed) && !restores_custom_dialog && (!event.op.starts_with("row_filter_") || row_filter_model_changed) && (event.op != "data_filter" || data_filter_model_changed) && !event.op.starts_with("fit_model_") && !event.op.starts_with("evaluate_design_") && !event.op.starts_with("excel_import_") && !matches!(event.op.as_str(), "dsd_fit_source" | "dsd_fit" | "dsd_spec" | "dsd_preview" | "refresh" | "page" | "column_stats" | "row_statistics_preview" | "column_width_values" | "table_filter" | "table_filter_save" | "row_editor" | "save") {
                             self.screening_fit.invalidate();
                         }
+                        if reply.ok && matches!(event.op.as_str(),
+                            "refresh" | "set_cell" | "paste_cells" | "replace_cells" | "add_rows" | "delete_rows"
+                            | "row_editor" | "row_state" | "rows_action" | "row_menu" | "row_filter_apply"
+                            | "column_menu" | "rename_column" | "delete_columns" | "cycle_modeling_type"
+                            | "table_options" | "formula_apply" | "sort_rows" | "data_filter" | "color_cells"
+                            | "run_script" | "run_table_script" | "run_julia_script") {
+                            if let Some(builder) = &mut self.control_builder { builder.invalidate(); }
+                        }
                         self.snapshot = snapshot;
                         if self.snapshot.data_filter_open && self.snapshot.loaded {
                             // A table script applied a saved filter: show its window with those settings.
@@ -1761,6 +1788,10 @@ impl Workbench {
     }
 
     fn launch_dialog(&mut self, name: &str) {
+        if name == "ControlChart" {
+            self.open_control_builder(self.default_roles(name));
+            return;
+        }
         self.modal_view = self.tab;
         if name == "FitModel" {
             self.launch_fit_model("standard_least_squares");
@@ -1770,6 +1801,14 @@ impl Workbench {
             self.bayesopt_launch = Some(crate::bayesopt_platform::BayesOptLaunchDialog::new(&self.snapshot));
             return;
         }
+        self.launcher = Some(Launcher {
+            platform: name.into(),
+            roles: self.default_roles(name),
+            ..Default::default()
+        });
+    }
+
+    fn default_roles(&self, name: &str) -> BTreeMap<String, Vec<String>> {
         let mut roles = BTreeMap::new();
         if let Some(platform) = self.snapshot.platforms.iter().find(|p| p.name == name) {
             for slot in &platform.roles {
@@ -1791,18 +1830,17 @@ impl Workbench {
                 roles.insert(slot.key.clone(), columns);
             }
         }
-        self.launcher = Some(Launcher {
-            platform: name.into(),
-            roles,
-            ..Default::default()
-        });
+        roles
     }
 
     fn launch_control_chart(&mut self, preset: &str) {
-        self.launch_dialog("ControlChart");
-        if let Some(launcher) = &mut self.launcher {
-            launcher.options.cc_chart = preset.into();
-        }
+        self.modal_view = self.tab;
+        self.launcher = Some(Launcher {
+            platform: "ControlChart".into(),
+            roles: self.default_roles("ControlChart"),
+            options: LauncherOptions { cc_chart: preset.into(), ..Default::default() },
+            ..Default::default()
+        });
     }
 
     fn launch_fit_model(&mut self, personality: &str) {
@@ -2354,7 +2392,17 @@ impl Workbench {
 
     fn recall_last_platform(&mut self) {
         let Some(name) = self.last_platform.clone() else { return; };
-        self.launch_dialog(&name);
+        if name == "ControlChart" {
+            if self.last_control_setup.is_some() {
+                self.recall_control_builder();
+                return;
+            }
+            let chart = self.last_launch_request.as_ref().and_then(|request| request["options"]["chart"].as_str())
+                .unwrap_or("auto").to_owned();
+            self.launch_control_chart(&chart);
+        } else {
+            self.launch_dialog(&name);
+        }
         if let Some(launcher) = &mut self.launcher {
             launcher.roles = self.last_roles.clone();
         }
@@ -2555,6 +2603,18 @@ impl Workbench {
             window_list::{Entry, Target},
         };
         let mut entries = self.scripts.window_entries();
+        if let Some(builder) = &self.control_builder {
+            entries.push(Entry {
+                target: Target::ControlBuilder,
+                title: control_chart_builder::title(&self.snapshot),
+                icon: Icon::Report,
+                used: Some(builder.opened),
+                opened: Some(builder.opened),
+                parent: Some(Target::Data),
+                hidden: builder.hidden,
+                minimized: builder.minimized,
+            });
+        }
         if let Some(filter) = &self.data_filter {
             entries.push(Entry {
                 target: Target::DataFilter,
@@ -2655,7 +2715,7 @@ impl Workbench {
             Target::Augment => Tab::Augment,
             Target::Screening => Tab::Screening,
             Target::ScreeningFit => Tab::ScreeningFit,
-            Target::DataFilter | Target::Script(_) => return None,
+            Target::DataFilter | Target::ControlBuilder | Target::Script(_) => return None,
         })
     }
 
@@ -2666,6 +2726,9 @@ impl Workbench {
                 self.window_minimize.insert(view, minimized);
             }
             (Target::Script(id), _) => self.scripts.set_minimized(id, minimized),
+            (Target::ControlBuilder, _) => {
+                if let Some(builder) = &mut self.control_builder { builder.minimize = Some(minimized); }
+            }
             _ => {
                 if let Some(filter) = &mut self.data_filter {
                     filter.minimize = Some(minimized);
@@ -2686,6 +2749,9 @@ impl Workbench {
                 self.window_minimized.remove(&view);
             }
             (Target::Script(id), _) => self.scripts.set_hidden(id, hidden),
+            (Target::ControlBuilder, _) => {
+                if let Some(builder) = &mut self.control_builder { builder.hidden = hidden; }
+            }
             _ => {
                 if let Some(filter) = &mut self.data_filter {
                     filter.hidden = hidden;
@@ -2698,6 +2764,7 @@ impl Workbench {
         use crate::window_list::Target;
         match target {
             Target::Data => self.submit(native!({"op":"close"})),
+            Target::ControlBuilder => self.control_builder = None,
             Target::DataFilter => {
                 if let Some(filter) = &mut self.data_filter {
                     filter.request_close();
@@ -2719,6 +2786,7 @@ impl Workbench {
         match target {
             Target::Data => self.activate_view(ctx, Tab::Data),
             Target::DataFilter => self.open_data_filter(),
+            Target::ControlBuilder => self.open_control_builder(BTreeMap::new()),
             Target::Report => self.activate_view(ctx, Tab::Report),
             Target::Log => self.activate_view(ctx, Tab::Script),
             Target::Design => self.activate_view(ctx, Tab::Design),
@@ -5325,144 +5393,7 @@ impl Workbench {
                             if launcher.platform == "ControlChart" {
                                 ui.separator();
                                 ui.strong(t("Chart Options", "控制图选项"));
-                                let opts = &mut launcher.options;
-                                let chart_label = |c: &str| match c {
-                                    "imr" => t("IMR (Individual & Moving Range)", "单值-移动极差 (IMR)"),
-                                    "xbar_r" => t("XBar and R", "均值与极差 (XBar/R)"),
-                                    "xbar_s" => t("XBar and S", "均值与标准差 (XBar/S)"),
-                                    "xbar" => t("XBar", "均值 (XBar)"),
-                                    "r" => t("R (Range)", "极差 (R)"),
-                                    "s" => t("S (Std Dev)", "标准差 (S)"),
-                                    "im" => t("Individual Measurement", "单值 (IM)"),
-                                    "mr" => t("Moving Range", "移动极差 (MR)"),
-                                    "run" => t("Run Chart", "运行图"),
-                                    "p" => t("P (Proportion)", "P 控制图"),
-                                    "np" => t("NP (Count Defective)", "NP 控制图"),
-                                    "c" => t("C (Defect Count)", "C 控制图"),
-                                    "u" => t("U (Defects per Unit)", "U 控制图"),
-                                    "levey_jennings" => t("Levey Jennings", "Levey Jennings 控制图"),
-                                    "presummarize" => t("Presummarize (IMR on Means/SD)", "预先汇总 (均值/标准差 IMR)"),
-                                    "uwma" => t("UWMA (Moving Average)", "UWMA 控制图"),
-                                    "ewma" => t("EWMA", "EWMA 控制图"),
-                                    "cusum" => t("CUSUM", "CUSUM 控制图"),
-                                    _ => t("Auto (from X / Sample Size)", "自动（按 X / 样本大小）"),
-                                };
-                                egui::Grid::new("cc_launcher_opts").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                                    ui.label(t("Chart Type:", "图型:"));
-                                    egui::ComboBox::from_id_salt("cc_chart_preset").width(210.0)
-                                        .selected_text(chart_label(&opts.cc_chart))
-                                        .show_ui(ui, |ui| {
-                                            for id in [
-                                                "auto", "imr", "xbar_r", "xbar_s", "xbar", "r", "s", "im", "mr",
-                                                "run", "p", "np", "c", "u", "levey_jennings", "presummarize",
-                                                "uwma", "ewma", "cusum",
-                                            ] {
-                                                if ui.selectable_label(opts.cc_chart == id, chart_label(id)).clicked() {
-                                                    opts.cc_chart = id.into();
-                                                }
-                                            }
-                                        });
-                                    ui.end_row();
-
-                                    ui.label(t("K Sigma:", "K Sigma:"));
-                                    ui.add(egui::TextEdit::singleline(&mut opts.cc_k).desired_width(90.0));
-                                    ui.end_row();
-
-                                    let needs_size = matches!(opts.cc_chart.as_str(), "p" | "np" | "u");
-                                    ui.label(if needs_size {
-                                        t("Sample Size (n or col):", "样本大小（常数或列名）:")
-                                    } else {
-                                        t("Sample Size (optional):", "样本大小（可选）:")
-                                    });
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut opts.cc_sample_size)
-                                            .hint_text(if needs_size { t("required: e.g. 50", "必需，如 50 或列名") } else { t("optional: n or col", "可选：常数或列名") })
-                                            .desired_width(140.0),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label(t("Phase (optional):", "阶段列（可选）:"));
-                                    egui::ComboBox::from_id_salt("cc_phase_col").width(150.0)
-                                        .selected_text(if opts.cc_phase.is_empty() { t("None", "无") } else { opts.cc_phase.as_str() })
-                                        .show_ui(ui, |ui| {
-                                            if ui.selectable_label(opts.cc_phase.is_empty(), t("None", "无")).clicked() {
-                                                opts.cc_phase.clear();
-                                            }
-                                            for c in &self.snapshot.columns {
-                                                if ui.selectable_label(opts.cc_phase == c.name, &c.name).clicked() {
-                                                    opts.cc_phase = c.name.clone();
-                                                }
-                                            }
-                                        });
-                                    ui.end_row();
-
-                                    match opts.cc_chart.as_str() {
-                                        "ewma" => {
-                                            ui.label(t("Weight (λ):", "权重 (λ):"));
-                                            ui.add(egui::TextEdit::singleline(&mut opts.cc_weight).desired_width(90.0));
-                                            ui.end_row();
-                                        }
-                                        "uwma" => {
-                                            ui.label(t("Moving Avg Span:", "移动平均跨度:"));
-                                            ui.add(egui::TextEdit::singleline(&mut opts.cc_span).desired_width(90.0));
-                                            ui.end_row();
-                                        }
-                                        "cusum" => {
-                                            ui.label(t("H / Shift / Head Start:", "H / 偏移 / 初始值:"));
-                                            ui.horizontal(|ui| {
-                                                ui.add(egui::TextEdit::singleline(&mut opts.cc_h).desired_width(48.0));
-                                                ui.add(egui::TextEdit::singleline(&mut opts.cc_shift).desired_width(48.0));
-                                                ui.add(egui::TextEdit::singleline(&mut opts.cc_head_start).desired_width(48.0));
-                                            });
-                                            ui.end_row();
-                                        }
-                                        "presummarize" => {
-                                            ui.label(t("Summarize On:", "汇总指标:"));
-                                            ui.horizontal(|ui| {
-                                                ui.selectable_value(&mut opts.cc_on, "means".into(), t("Group Means", "组均值"));
-                                                ui.selectable_value(&mut opts.cc_on, "std_devs".into(), t("Group Std Devs", "组标准差"));
-                                            });
-                                            ui.end_row();
-                                        }
-                                        "imr" | "im" | "mr" => {
-                                            ui.label(t("Range Span:", "极差跨度:"));
-                                            ui.horizontal(|ui| {
-                                                ui.add(egui::TextEdit::singleline(&mut opts.cc_range_span).desired_width(50.0));
-                                                ui.checkbox(&mut opts.cc_median_mr, t("Median MR", "中位数极差"));
-                                            });
-                                            ui.end_row();
-                                        }
-                                        _ => {}
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    if opts.cc_chart == "cusum" {
-                                        ui.checkbox(&mut opts.cc_two_sided, t("Two Sided", "双侧"));
-                                        ui.checkbox(&mut opts.cc_data_units, t("Data Units", "数据单位"));
-                                    } else {
-                                        ui.checkbox(&mut opts.cc_tests, t("Tests 1–8", "检验 1–8"));
-                                        if matches!(opts.cc_chart.as_str(), "auto" | "xbar_r" | "xbar_s" | "xbar" | "p" | "np" | "c" | "u") {
-                                            ui.checkbox(&mut opts.cc_oc_curve, t("OC Curve", "OC 曲线"));
-                                        }
-                                    }
-                                });
-                                if matches!(opts.cc_chart.as_str(), "auto" | "imr" | "im") && opts.cc_phase.is_empty() {
-                                    ui.checkbox(&mut opts.cc_capability, t("Process capability for individual charts", "单值图附带过程能力分析"));
-                                    if opts.cc_capability {
-                                        ui.weak(t("Blank limits use each column's Spec Limits. Without LSL or USL, only charts are shown.",
-                                            "留空时读取各列的规格限。没有下限或上限时只显示控制图。"));
-                                        ui.horizontal_wrapped(|ui| {
-                                            for (label, value) in [("LSL", &mut opts.pc_lsl), (t("Target", "目标"), &mut opts.pc_target), ("USL", &mut opts.pc_usl)] {
-                                                ui.label(label);
-                                                ui.add(egui::TextEdit::singleline(value).hint_text(".").desired_width(65.0));
-                                            }
-                                        });
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.checkbox(&mut opts.cc_show_specs, t("Show spec limits", "显示规格线"));
-                                            ui.checkbox(&mut opts.cc_probability, t("Normal probability plot", "正态概率图"));
-                                        });
-                                    }
-                                }
+                                launcher.options.control_fields(ui, &self.snapshot.columns);
                             } else if launcher.platform == "ProcessCapability" {
                                 ui.separator();
                                 ui.strong(t("Spec Limits (optional override)", "规格限（可选覆盖）"));
@@ -5580,43 +5511,7 @@ impl Workbench {
             if run {
                 let mut req = native!({"op":"launch","platform":launcher.platform,"roles":launcher.roles});
                 if launcher.platform == "ControlChart" {
-                    let o = &launcher.options;
-                    let mut map = native!({"chart": o.cc_chart.clone(), "k": o.cc_k.clone()});
-                    if !o.cc_sample_size.trim().is_empty() { map["sample_size"] = native!(o.cc_sample_size.clone()); }
-                    if !o.cc_phase.is_empty() { map["phase"] = native!(o.cc_phase.clone()); }
-                    if !o.cc_sigma.trim().is_empty() { map["sigma"] = native!(o.cc_sigma.clone()); }
-                    match o.cc_chart.as_str() {
-                        "ewma" => { map["weight"] = native!(o.cc_weight.clone()); }
-                        "uwma" => { map["span"] = native!(o.cc_span.clone()); }
-                        "cusum" => {
-                            map["h"] = native!(o.cc_h.clone());
-                            map["shift"] = native!(o.cc_shift.clone());
-                            map["head_start"] = native!(o.cc_head_start.clone());
-                            map["two_sided"] = native!(o.cc_two_sided);
-                            map["data_units"] = native!(o.cc_data_units);
-                        }
-                        "presummarize" => { map["on"] = native!(o.cc_on.clone()); }
-                        "imr" | "im" | "mr" => {
-                            map["range_span"] = native!(o.cc_range_span.clone());
-                            map["median_moving_range"] = native!(o.cc_median_mr);
-                        }
-                        _ => {}
-                    }
-                    if o.cc_tests && o.cc_chart != "cusum" { map["tests"] = native!(true); }
-                    if matches!(o.cc_chart.as_str(), "auto" | "imr" | "im") && o.cc_phase.is_empty() {
-                        map["auto_capability"] = native!(o.cc_capability);
-                        if o.cc_capability {
-                            map["show_spec_limits"] = native!(o.cc_show_specs);
-                            map["normal_quantile_plot"] = native!(o.cc_probability);
-                            for (key, value) in [("lsl", &o.pc_lsl), ("target", &o.pc_target), ("usl", &o.pc_usl)] {
-                                if !matches!(value.trim(), "" | ".") { map[key] = native!(value.clone()); }
-                            }
-                        }
-                    }
-                    if o.cc_oc_curve && matches!(o.cc_chart.as_str(), "auto" | "xbar_r" | "xbar_s" | "xbar" | "p" | "np" | "c" | "u") {
-                        map["oc_curve"] = native!(true);
-                    }
-                    req["options"] = map;
+                    req["options"] = launcher.options.control_options();
                 } else if launcher.platform == "ProcessCapability" {
                     let o = &launcher.options;
                     let mut map = native!({});
@@ -5643,6 +5538,7 @@ impl Workbench {
                     req["options"] = native!({"horizon": launcher.options.ts_horizon.clone()});
                 }
                 self.last_platform = Some(launcher.platform.clone());
+                self.last_control_setup = None;
                 self.last_roles = launcher.roles.clone();
                 self.last_launch_request = Some(req.clone());
                 self.submit(req);
@@ -6956,6 +6852,7 @@ impl eframe::App for Workbench {
             );
         }
         self.data_filter_window(ctx);
+        self.control_builder_window(ctx);
         self.tool_viewports(ctx);
         for action in self
             .scripts
@@ -7216,6 +7113,11 @@ fn disclosure_mark(ui: &mut Ui) {
 }
 fn model_marker(ui: &mut Ui, column: &Column) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 20.0), egui::Sense::click());
+    paint_model_marker(ui, rect, column);
+    response
+}
+
+fn paint_model_marker(ui: &Ui, rect: egui::Rect, column: &Column) {
     let rect = rect.shrink2(egui::vec2(2.0, 4.0));
     if column.modeling == "Continuous" {
         ui.painter().add(egui::Shape::convex_polygon(
@@ -7238,7 +7140,6 @@ fn model_marker(ui: &mut Ui, column: &Column) -> egui::Response {
             );
         }
     }
-    response
 }
 fn model_color(column: &Column) -> Color32 {
     if column.modeling == "Continuous" {

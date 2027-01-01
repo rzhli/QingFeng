@@ -474,18 +474,40 @@ struct Probe {
 impl Probe {
     /// Render the same central surface as the independent Data Filter viewport.
     fn draw_data_filter(&mut self, app: &mut Workbench, events: Vec<egui::Event>) {
+        self.draw_child(app, "data_filter_window", Workbench::data_filter_surface, events);
+    }
+
+    fn draw_child(&mut self, app: &mut Workbench, viewport: &str, surface: fn(&mut Workbench, &egui::Context), events: Vec<egui::Event>) {
         let scale = app.prefs.ui_scale * self.native_scale;
         let [width, height] = self.size;
         let mut input = table_preview_input(width, height, self.frame);
-        input.viewport_id = egui::ViewportId::from_hash_of("data_filter_window");
+        input.viewport_id = egui::ViewportId::from_hash_of(viewport);
         input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO,
             egui::vec2(width as f32, height as f32) / scale));
         input.focused = false;
         input.events = events;
         input.viewports.entry(input.viewport_id).or_default().native_pixels_per_point = Some(self.native_scale);
         self.frame += 1;
-        self.output = self.ctx.run(input, |ctx| app.data_filter_surface(ctx));
+        self.output = self.ctx.run(input, |ctx| surface(app, ctx));
         self.pending_textures.append(self.output.textures_delta.clone());
+    }
+
+    fn draw_control_builder(&mut self, app: &mut Workbench, events: Vec<egui::Event>) {
+        self.draw_child(app, "control_chart_builder", Workbench::control_builder_surface, events);
+    }
+
+    fn control_gesture(&mut self, app: &mut Workbench, source: &str, target: &str) {
+        let start = self.text(source).center();
+        let end = self.text(target).center();
+        for (pos, pressed) in [(start, Some(true)), (start.lerp(end, 0.5), None), (end, None), (end, Some(false))] {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = pressed {
+                events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                    pressed, modifiers: egui::Modifiers::NONE });
+            }
+            self.draw_control_builder(app, events);
+        }
+        self.draw_control_builder(app, vec![]);
     }
 
     fn click_data_filter(&mut self, app: &mut Workbench, label: &str) {
@@ -4167,6 +4189,74 @@ fn menu_bar_window_class_visibility_cascades_and_window_commands() {
     assert!(unhide_items.iter().any(|l| l == "Demo - Distribution"));
     app.run_menu(crate::menu_bar::Cmd::UnhideAll, &probe.ctx);
     assert!(!app.window_hidden.contains(&Tab::Report));
+}
+
+#[test]
+fn control_chart_builder_drops_preview_in_its_own_window_and_only_done_launches() {
+    let (engine, requests, replies) = Engine::mock();
+    let mut app = Workbench::new(engine, false);
+    requests.try_recv().unwrap();
+    app.ready = true;
+    app.busy = false;
+    app.tab = Tab::Data;
+    grid_fixture(&mut app, 3, 10);
+    app.snapshot.table_generation = 11;
+    app.snapshot.columns[0].kind = "continuous".into();
+    app.snapshot.columns[1].kind = "categorical".into();
+    app.snapshot.columns[1].modeling = "Nominal".into();
+    let mut probe = Probe::new(&mut app);
+    probe.size = [920, 640];
+    app.run_menu(crate::menu_bar::Cmd::Launch("ControlChart"), &probe.ctx);
+    assert!(app.launcher.is_none());
+    assert!(app.window_entries().iter().any(|entry| entry.target == Target::ControlBuilder));
+    for _ in 0..3 { probe.draw_control_builder(&mut app, vec![]); }
+    let canvas = "Drop a continuous column here";
+    probe.control_gesture(&mut app, "Column 2", canvas);
+    probe.text("Y requires a continuous column.");
+    assert!(requests.try_recv().is_err());
+    probe.control_gesture(&mut app, "Column 1", canvas);
+    let first = requests.try_recv().unwrap();
+    assert_eq!(first["op"], "control_chart_preview");
+    assert_eq!(first["table_generation"], 11);
+    assert_eq!(first["roles"]["y"], native!(["Column 1"]));
+    probe.control_gesture(&mut app, "Column 2", "Phase");
+    assert!(requests.try_recv().is_err());
+    replies.send(crate::engine::Event { op: "control_chart_preview".into(), result: Err("stale".into()) }).unwrap();
+    app.receive(&probe.ctx);
+    probe.draw_control_builder(&mut app, vec![]);
+    let phased = requests.try_recv().unwrap();
+    assert_eq!(phased["options"]["phase"], "Column 2");
+    let respond = || {
+        replies.send(crate::engine::Event { op: "control_chart_preview".into(), result: Ok(Reply {
+            ok: true, message: String::new(), error: String::new(), snapshot: None,
+            data: Some(native!({"table_generation":11,"chart":"imr","panels":[
+                {"options":{"ylabel":"Column 1"},"data":{"labels":["A","B","C"],"statistic":[2,4,3],"center":[3,3,3],"lcl":[0,0,0],"ucl":[6,6,6]}},
+                {"options":{"ylabel":"Moving Range of Column 1"},"data":{"labels":["A","B","C"],"statistic":[null,2,1],"center":[1,1,1]}}
+            ]})),
+        }) }).unwrap();
+    };
+    respond();
+    app.receive(&probe.ctx);
+    for _ in 0..3 { probe.draw_control_builder(&mut app, vec![]); }
+    probe.text("Individual & Moving Range chart of Column 1");
+    probe.text("Moving Range of Column 1");
+    assert!(!app.report_open && !app.dirty);
+    probe.control_gesture(&mut app, "Start Over", "Start Over");
+    probe.text(canvas);
+    probe.control_gesture(&mut app, "Undo", "Undo");
+    assert_eq!(requests.try_recv().unwrap(), phased);
+    respond();
+    app.receive(&probe.ctx);
+    for _ in 0..3 { probe.draw_control_builder(&mut app, vec![]); }
+    probe.control_gesture(&mut app, "Show Connect Line", "Show Connect Line");
+    probe.control_gesture(&mut app, "Done", "Done");
+    let launch = requests.try_recv().unwrap();
+    assert_eq!(launch["op"], "launch");
+    assert_eq!(launch["roles"], phased["roles"]);
+    assert_eq!(launch["options"], phased["options"]);
+    assert_eq!(launch["display"]["connect_line"], false);
+    assert!(app.control_builder.is_none());
+    assert!(requests.try_recv().is_err());
 }
 
 #[test]

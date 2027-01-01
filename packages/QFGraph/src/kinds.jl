@@ -553,14 +553,16 @@ function _draw!(fig, ::Val{:control_chart}, spec, data)
     ax = Axis(fig[1, 1]; xlabel = individual ? "Subgroup" : "Sample", ylabel = string(_opt(spec, "ylabel", "")),
               title = individual ? "" : string(_opt(spec, "kind", "")) * " Chart")
     n <= 30 && length(labels) == n && (ax.xticks = (idx, labels))
+    connect = _opt(spec, "connect_line", true)
+    points = _opt(spec, "show_points", true)
     if individual
-        lines!(ax, idx, stat; color = :gray)
+        connect && lines!(ax, idx, stat; color = :gray)
         shapes = [marker == 3 ? :utriangle : :circle for marker in markers]
         strokes = [color == 2 ? :crimson : color in (0, 3) ? :seagreen : :steelblue for color in colors]
-        scatter!(ax, idx, stat; marker = shapes, color = :white, strokecolor = strokes, strokewidth = 1, markersize = 7)
+        points && scatter!(ax, idx, stat; marker = shapes, color = :white, strokecolor = strokes, strokewidth = 1, markersize = 7)
     else
-        lines!(ax, idx, stat; color = _color(1))
-        scatter!(ax, idx, stat; color = _color(1), markersize = 6)
+        connect && lines!(ax, idx, stat; color = _color(1))
+        points && scatter!(ax, idx, stat; color = _color(1), markersize = 6)
     end
     lines!(ax, idx, center; color = :green, label = "Avg")
     lines!(ax, idx, lcl; color = :red, linestyle = individual ? :solid : :dash, label = "LCL")
@@ -574,7 +576,7 @@ function _draw!(fig, ::Val{:control_chart}, spec, data)
     end
     show_specs && axislegend(ax; position = :rt)
     viol = [Int(v) for v in get(spec.data, "violations", Int[]) if 1 <= v <= n]
-    isempty(viol) || scatter!(ax, idx[viol], stat[viol]; color = :red, markersize = 10, marker = :xcross)
+    points && !isempty(viol) && scatter!(ax, idx[viol], stat[viol]; color = :red, markersize = 10, marker = :xcross)
     phases = get(spec.data, "phase", Any[])
     if length(phases) == n
         for i in 2:n
@@ -590,9 +592,10 @@ function _draw!(fig, ::Val{:cusum}, spec, data)
     n = length(high)
     idx = collect(1.0:n)
     ax = Axis(fig[1, 1]; xlabel = "Sample", ylabel = string(_opt(spec, "ylabel", "Cumulative Sum")), title = "CUSUM Chart")
-    scatterlines!(ax, idx, high; color = _color(1), label = "S+")
+    draw = _opt(spec, "show_points", true) ? (_opt(spec, "connect_line", true) ? scatterlines! : scatter!) : lines!
+    draw(ax, idx, high; color = _color(1), label = "S+")
     if _opt(spec, "two_sided", true) && length(low) == n && any(isfinite, low)
-        scatterlines!(ax, idx, -low; color = _color(2), label = "S-")
+        draw(ax, idx, -low; color = _color(2), label = "S-")
         hlines!(ax, [-h]; color = :red, linestyle = :dash)
     end
     hlines!(ax, [h]; color = :red, linestyle = :dash, label = "H")

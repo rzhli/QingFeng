@@ -25,6 +25,7 @@ impl Default for Settings {
 pub enum Target {
     Data,
     DataFilter,
+    ControlBuilder,
     Report,
     Design,
     EasyDoe,
@@ -83,7 +84,7 @@ impl Target {
     pub fn kind(self) -> u32 {
         match self {
             Target::Data => DATA,
-            Target::DataFilter | Target::Report | Target::ScreeningFit => REPORT,
+            Target::DataFilter | Target::ControlBuilder | Target::Report | Target::ScreeningFit => REPORT,
             Target::Log | Target::Script(_) => SCRIPT,
             Target::Design | Target::EasyDoe | Target::Augment | Target::Screening => DOE,
         }
