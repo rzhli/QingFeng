@@ -564,7 +564,7 @@ impl Panel {
             if path.len() > 1 { lines.add(egui::Shape::line(path, stroke)); }
         };
         for (values, color) in &self.references {
-            let stroke = Stroke::new(1.6, *color);
+            let stroke = Stroke::new(1.6_f32, *color);
             if values.len() == 1 && values[0].is_finite() {
                 lines.hline(plot.x_range(), value_y(values[0]), stroke);
             } else {
@@ -573,7 +573,7 @@ impl Panel {
         }
         for (number, values) in self.series.iter().enumerate() {
             let color = if number == 0 { GREEN } else { BLUE };
-            if !setup.hide_line { trace(values, Stroke::new(1.1, if number == 0 { Color32::GRAY } else { BLUE })); }
+            if !setup.hide_line { trace(values, Stroke::new(1.1_f32, if number == 0 { Color32::GRAY } else { BLUE })); }
             if setup.hide_points { continue; }
             for (index, &value) in values.iter().enumerate() {
                 if !value.is_finite() { continue; }
