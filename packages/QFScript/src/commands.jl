@@ -827,6 +827,16 @@ function _cmd_fit_model(env::ScriptEnv, raw; group::Bool = false)
             append!(freqs, _role_cols(c))
         elseif h === :effects
             effects = String[_effect_text(a) for a in _cargs(c)]
+        elseif h === :randomeffects
+            length(_cargs(c)) == 1 && !haskey(opts, :random_effect) || throw(ArgumentError("Specify one random intercept."))
+            opts[:random_effect] = only(_role_cols(c))
+        elseif h === :nointercept
+            opts[:no_intercept] = _flag(c)
+        elseif h === :nobounds
+            opts[:unbounded] = _flag(c)
+        elseif h === :method
+            normalize_name(_string(only(_cargs(c)))) === :reml || throw(_unsupported("Fit Model", c))
+            opts[:method] = :reml
         elseif h === :personality
             name = _string(_cargs(c)[1])
             personality = get(_PERSONALITY_REV, normalize_name(name), nothing)
@@ -890,6 +900,7 @@ function _cmd_fit_model(env::ScriptEnv, raw; group::Bool = false)
     (run_seen || prof !== nothing || cont !== nothing) || throw(ArgumentError(
         "Fit Model without Run(...) is a model script, not a launch command."))
     if prof !== nothing || cont !== nothing
+        haskey(opts, :random_effect) && throw(ArgumentError("Use the prediction profiler in the REML report."))
         popts = Dict{Symbol,Any}()
         effects === nothing || (popts[:effects] = effects)
         prof !== nothing && _profiler_run_parts!(popts, prof, "Profiler")
@@ -1070,6 +1081,8 @@ function _cmd_control_chart(env::ScriptEnv, raw)
             opts[:range_span] = _int(_cargs(c)[1])
         elseif h === :medianmovingrange
             opts[:median_moving_range] = _flag(c)
+        elseif h === :leveyjenningssigma
+            opts[:levey_jennings_sigma] = _flag(c)
         elseif h === :autocapability
             opts[:auto_capability] = _flag(c)
         elseif h === :showspeclimits
@@ -1418,6 +1431,105 @@ function _cmd_reliability_growth(env::ScriptEnv, raw)
     return (platform = :ReliabilityGrowth, roles = RoleSpec(y = ys, by = bys), kwargs = kw)
 end
 
+function _cmd_graph_builder(::ScriptEnv, raw)
+    roles = Dict{Symbol,Vector{Symbol}}()
+    options = Dict{Symbol,Any}()
+    for argument in raw
+        head = _chead(argument)
+        if head in (:x, :y, :by, :group, :weight)
+            roles[head] = _role_cols(argument)
+        elseif head === :element
+            options[:element] = Symbol(lowercase(_string(only(_cargs(argument)))))
+        else
+            throw(_unsupported("Graph Builder", argument))
+        end
+    end
+    return (platform = :GraphBuilder, roles = RoleSpec(; roles...), kwargs = (; options))
+end
+
+function _ratio_option!(options, option)
+    key, values = _chead(option), _cargs(option)
+    if key === :equivalencewithratios
+        !isempty(values) && first(values) == 1 || throw(_unsupported("Equivalence Test", option))
+        foreach(setting -> _ratio_option!(options, setting), values[2:end])
+        return
+    end
+    names = key === :setdecisionlines ? (:lower_ratio, :upper_ratio) : key === :setalphalevel ? (:alpha,) : ()
+    !isempty(names) && length(names) == length(values) || throw(_unsupported("Equivalence Test", option))
+    for (name, value) in zip(names, values)
+        number = _number(value)
+        get!(options, name, number) == number || throw(ArgumentError("Use identical ratio settings for all three parameters."))
+    end
+end
+
+function _cmd_profile_curve(raw)
+    roles = Dict{Symbol,Vector{Symbol}}()
+    options = Dict{Symbol,Any}()
+    curve_doe = false
+    for argument in raw
+        head = _chead(argument)
+        if head in (:y, :z, :group)
+            roles[head === :z ? :x : head] = _role_cols(argument)
+        elseif head === :dataformat
+            only(_cargs(argument)) === :row || throw(_unsupported("Fit Curve", argument))
+        elseif head === :times
+            options[:times] = _number.(_cargs(argument))
+        elseif head in (:f2analysis, :fitweibullgrowth)
+            haskey(options, :mode) && throw(ArgumentError("Run one curve analysis per call."))
+            options[:mode] = head === :f2analysis ? :f2 : :weibull
+            for setting in _cargs(argument)
+                key, values = _chead(setting), _cargs(setting)
+                if key === :curvedoeanalysis
+                    curve_doe = _flag(setting)
+                elseif head === :f2analysis && key === :referencelevel
+                    options[:reference] = _string(only(values))
+                elseif head === :f2analysis && key in (:alpha, :bootstrapsamples, :randomseed)
+                    options[key === :alpha ? :alpha : key === :bootstrapsamples ? :samples : :seed] = _number(only(values))
+                else
+                    throw(_unsupported("Fit Curve", setting))
+                end
+            end
+        elseif head !== :sendtoreport
+            throw(_unsupported("Fit Curve", argument))
+        end
+    end
+    haskey(options, :mode) || throw(ArgumentError("Row format requires F2 Analysis or Fit Weibull Growth."))
+    curve_doe && isempty(get(roles, :x, Symbol[])) && throw(ArgumentError("Curve DOE Analysis needs Z factors."))
+    curve_doe || delete!(roles, :x)
+    return (platform = :FitCurve, roles = RoleSpec(; roles...), kwargs = Dict{Symbol,Any}(:options => options))
+end
+
+function _cmd_fit_curve(::ScriptEnv, raw)
+    any(argument -> _chead(argument) in (:dataformat, :f2analysis, :fitweibullgrowth), raw) && return _cmd_profile_curve(raw)
+    roles = Dict{Symbol,Vector{Symbol}}()
+    options = Dict{Symbol,Any}()
+    logistic = false
+    for argument in raw
+        head = _chead(argument)
+        if head in (:x, :y, :group, :by)
+            roles[head] = _role_cols(argument)
+        elseif head === :fitlogistic4p
+            logistic = true
+            for setting in _cargs(argument)
+                (setting === :testparallelism || (_chead(setting) === :testparallelism && _flag(setting))) && continue
+                _chead(setting) === :equivalencetest || throw(_unsupported("Fit Logistic 4P", setting))
+                for option in _cargs(setting)
+                    key, values = _chead(option), _cargs(option)
+                    if key === :referencegroup
+                        options[:reference] = _string(only(values))
+                    else
+                        _ratio_option!(options, option)
+                    end
+                end
+            end
+        elseif head !== :sendtoreport
+            throw(_unsupported("Fit Curve", argument))
+        end
+    end
+    logistic == !isempty(get(roles, :group, Symbol[])) || throw(ArgumentError("Grouped Fit Curve requires Fit Logistic 4P and Group."))
+    return (platform = :FitCurve, roles = RoleSpec(; roles...), kwargs = Dict{Symbol,Any}(:options => options))
+end
+
 function _cmd_degradation(env::ScriptEnv, raw)
     ys = Symbol[]
     xs = Symbol[]
@@ -1451,6 +1563,10 @@ function _cmd_degradation(env::ScriptEnv, raw)
             opts[:interval] = m
         elseif h === :inversepredictionalpha
             opts[:alpha] = _number(_cargs(c)[1])
+        elseif h in (:stabilityalpha, :confidence)
+            opts[h === :confidence ? :confidence : :stability_alpha] = _number(only(_cargs(c)))
+        elseif h === :displaymodel
+            opts[:display_model] = Symbol(_string(only(_cargs(c))))
         elseif h === :pathspecifications
             for sl in _cargs(c)
                 for s in _cargs(sl)
@@ -1892,6 +2008,8 @@ const _COMMANDS = Dict{Symbol,Function}(
     :recurrenceanalysis => _cmd_recurrence,
     :reliabilitygrowth => _cmd_reliability_growth,
     :degradation => _cmd_degradation,
+    :graphbuilder => _cmd_graph_builder,
+    :fitcurve => _cmd_fit_curve,
     :reliabilityforecast => _cmd_reliability_forecast,
     :bayesianoptimization => _cmd_bayesian_optimization,
     :doe => _cmd_doe)

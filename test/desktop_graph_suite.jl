@@ -9,6 +9,27 @@
     ])
     QingFeng.SESSION[] = Session(dt, "GraphData", String[])
 
+    @testset "Graph Builder selection follows the current table only" begin
+        result = QingFeng.desktop_dispatch(Dict{String,Any}("op" => "launch", "platform" => "GraphBuilder",
+            "roles" => Dict("x" => ["Grp"], "y" => ["Y"]), "options" => Dict("element" => "points")))
+        @test result["ok"]
+        payload = result["snapshot"]["report"]["nodes"][2]["meta"]["interactive"]
+        @test payload["tick_labels"] == ["A", "B"]
+        @test payload["x"] == repeat([1.0, 2.0]; inner = 5)
+        request = Dict{String,Any}("op" => "select_row_range", "rows" => [1, 3, 8],
+            "table_generation" => payload["table_generation"], "data_version" => payload["data_version"])
+        @test QingFeng.desktop_dispatch(request)["ok"] && selected_rows(dt) == [1, 3, 8]
+        for invalid in (Dict("rows" => [2, 99]), Dict("table_generation" => payload["table_generation"] + 1),
+                        Dict("data_version" => payload["data_version"] + 1))
+            @test !QingFeng.desktop_dispatch(merge(request, invalid))["ok"]
+            @test selected_rows(dt) == [1, 3, 8]
+        end
+        @test QingFeng.desktop_dispatch(merge(request, Dict("rows" => Int[])))["ok"]
+        @test isempty(selected_rows(dt))
+        QingFeng._desktop_clear_report!()
+        @test !QingFeng.desktop_dispatch(request)["ok"] && isempty(selected_rows(dt))
+    end
+
     # 1. GraphBuilder across all elements
     for elem in ("points", "line", "smoother", "bar", "boxplot", "histogram", "heatmap", "contour")
         roles = elem in ("bar", "boxplot") ? Dict("x" => ["Grp"], "y" => ["Y"]) :

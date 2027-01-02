@@ -16,6 +16,8 @@ function _desktop_column_property_ids(col, attr::AbstractDict; imported_formula:
     has_property(col, ValueOrder) && push!(ids, "value_order")
     has_property(col, ValueColors) && push!(ids, "value_colors")
     has_property(col, Notes) && push!(ids, "notes")
+    forced = get(attr, "forced_values", nothing)
+    forced isa AbstractVector && !isempty(forced) && push!(ids, "forced_values")
     return ids
 end
 
@@ -144,12 +146,18 @@ function _desktop_column_formula_text(node, renames)
     throw(ArgumentError("Unsupported formula expression."))
 end
 
-function _desktop_column_rename!(table, renames)
+function _desktop_column_rename!(table, renames; original_table = table)
     all(name -> has_column(table, name), keys(renames)) || throw(ArgumentError("A renamed column no longer exists."))
     newnames = [get(renames, c.name, c.name) for c in table.columns]
     all(name -> !isempty(strip(name)), newnames) || throw(ArgumentError("Column names cannot be empty."))
     allunique(newnames) || throw(ArgumentError("Column names must be unique."))
     attrs = get(table.metadata, "desktop_columns", Dict{String,Any}())
+    previous_attrs = get(original_table.metadata, "desktop_columns", Dict{String,Any}())
+    for (name, target) in renames
+        name != target && get(get(previous_attrs, name, Dict()), "name_locked", false) === true &&
+            get(get(attrs, name, Dict()), "name_locked", false) === true &&
+            throw(ArgumentError("Unlock the column name '$name' in Column Info before renaming it."))
+    end
     table.metadata["desktop_columns"] = Dict(get(renames, k, k)=>v for (k,v) in attrs)
     original = get(table.metadata, "desktop_column_original_order", column_names(table))
     table.metadata["desktop_column_original_order"] = [get(renames, name, name) for name in original]
@@ -208,7 +216,9 @@ function _desktop_column_menu(request)
     names = needs_names ? _desktop_column_names(table,request) : _desktop_names(request,"columns";default=String[])
     foreach(name -> column(table,name), names)
     staged = deepcopy(table)
-    attrs = get!(staged.metadata,"desktop_columns",Dict{String,Any}())
+    attrs = Dict{String,Any}(name => Dict{String,Any}(properties)
+        for (name, properties) in get(staged.metadata, "desktop_columns", Dict()))
+    staged.metadata["desktop_columns"] = attrs
     groups = get!(staged.metadata,"desktop_column_groups",Dict{String,Any}())
     attr(name) = get!(attrs,name,Dict{String,Any}())
     statements = String[]
@@ -229,7 +239,8 @@ function _desktop_column_menu(request)
         changes = get(request,"changes",Dict())
         changes isa AbstractDict || throw(ArgumentError("Invalid column attributes."))
         all(k->k in ("data_type","modeling","units","notes","lsl","usl","target","format","value_labels",
-                "value_order","value_colors","coding","design_role","response_limits"),keys(changes)) ||
+                "value_order","value_colors","coding","design_role","response_limits","forced_values",
+                "show_spec_lines","process_importance","name_locked","thousands_separator"),keys(changes)) ||
             throw(ArgumentError("Unknown column attribute."))
         if haskey(request,"name")
             length(names)==1 || throw(ArgumentError("Rename one column at a time in Column Info."))
@@ -338,16 +349,45 @@ function _desktop_column_menu(request)
                         lower=number("lower"),middle=number("middle"),upper=number("upper"),importance=number("importance")))
                 end
             end
-            if haskey(changes,"format")
-                value = _desktop_string(changes,"format";empty=true)
-                if value != get(get(attrs,name,Dict()),"format","")
-                    isempty(value) ? pop!(attr(name),"format",nothing) : (attr(name)["format"] = value)
+            if !has_property(c, SpecLimits) && (get(changes, "show_spec_lines", false) === true ||
+                    get(changes, "process_importance", nothing) !== nothing)
+                throw(ArgumentError("Enter a specification limit or target before setting graph reference lines or process importance."))
+            end
+            for key in ("format", "forced_values", "show_spec_lines", "process_importance", "name_locked", "thousands_separator")
+                clear_spec = key in ("show_spec_lines", "process_importance") && !has_property(c, SpecLimits)
+                haskey(changes, key) || clear_spec || continue
+                value = if clear_spec
+                    nothing
+                elseif key == "format"
+                    text = _desktop_string(changes, key; empty=true)
+                    isempty(text) ? nothing : text
+                elseif key == "forced_values"
+                    values = changes[key]
+                    values isa AbstractVector || throw(ArgumentError("Forced values must be a list."))
+                    if dtype === :Numeric
+                        all(value -> value isa Real && !(value isa Bool) && isfinite(value), values) ||
+                            throw(ArgumentError("Enter finite numeric forced values."))
+                    else
+                        all(value -> value isa AbstractString, values) || throw(ArgumentError("Enter text forced values."))
+                    end
+                    isempty(values) ? nothing : collect(values)
+                elseif key == "process_importance"
+                    importance = changes[key]
+                    importance === nothing || (importance isa Real && !(importance isa Bool) && isfinite(importance) && importance >= 0) ||
+                        throw(ArgumentError("Process importance must be a nonnegative number."))
+                    importance
+                else
+                    _desktop_boolean(changes, key) ? true : nothing
+                end
+                previous = get(get(attrs, name, Dict()), key, nothing)
+                if !isequal(value, previous) && !(key == "format" && value === nothing && previous == "")
+                    value === nothing ? pop!(attr(name), key, nothing) : (attr(name)[key] = value)
                     changed = true
                 end
             end
             staged.columns[i]=c
         end
-        isempty(renames) || _desktop_column_rename!(staged,renames)
+        isempty(renames) || _desktop_column_rename!(staged,renames; original_table = table)
         recalculate=changed
     elseif action == "reorder"
         order = _desktop_string(request,"order")

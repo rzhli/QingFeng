@@ -101,14 +101,15 @@ function _cc_kernel(kind::Symbol, seg::DataTable, y::Symbol, xcol, chart::Symbol
         return QFStats.s_chart(vals, groups; sample_size = const_size, k = k, sigma = sigma, sigma_from = from,
                                  tests = tests, westgard = wg)
     elseif kind === :im || kind === :mr
+        source = get(opts, :levey_jennings_sigma, false) ? :overall : :range
         labels = groups === nothing ? nothing :
                  Any[g for (g, v) in zip(groups, vals) if v isa Real && isfinite(v)]
         if kind === :im
-            return QFStats.individual_chart(vals; labels = labels, k = k, sigma = sigma, range_span = span,
+            return QFStats.individual_chart(vals; labels = labels, k = k, sigma = sigma, sigma_from = source, range_span = span,
                                               median_moving_range = medmr, center = center, tests = tests,
                                               westgard = wg)
         end
-        return QFStats.moving_range_chart(vals; labels = labels, k = k, sigma = sigma, range_span = span,
+        return QFStats.moving_range_chart(vals; labels = labels, k = k, sigma = sigma, sigma_from = source, range_span = span,
                                             median_moving_range = medmr, tests = tests, westgard = wg)
     elseif kind === :uwma
         return QFStats.uwma_chart(vals, groups; sample_size = const_size, span = Int(get(opts, :span, 3)), k = k,
@@ -246,7 +247,8 @@ function _cc_chart_node(sub::DataTable, y::Symbol, xcol, kind::Symbol, chart::Sy
                                                     meta = Dict("sigma_source" => _cc_source(results[end][2])))))
     else
         result = only(results)[2]
-        source = result.sigma_source == "average moving range" ? "Moving Range" : result.sigma_source
+        source = result.sigma_source == "average moving range" ? "Moving Range" :
+            result.sigma_source == "overall standard deviation (Levey Jennings)" ? "Levey Jennings" : result.sigma_source
         push!(summary, Any[kind === :im ? "Individual" : "Moving Range", first(lo), first(cen), first(hi), source, 1])
     end
     tn = _cc_tests_node(hits, get(opts, :tests, nothing) ∉ (nothing, false) || get(opts, :westgard, nothing) ∉ (nothing, false))
@@ -282,7 +284,22 @@ function _cc_mr2_df(count)
     return ranges / (pi - 2 + 4 * (ranges - 1) / ranges * adjacent_covariance)
 end
 
-function _cc_individual_report(sub, response, xcol, chart, opts, k, level, limits)
+function _cc_histogram(values, overall)
+    low, high = extrema(values)
+    rough = clamp(3.5 * overall.std / cbrt(overall.n), (high - low) / 50, (high - low) / 5)
+    scale = 10.0 ^ floor(log10(rough))
+    width = scale * argmin(step -> abs(step - rough / scale), (1.0, 2.0, 2.5, 5.0, 10.0))
+    start = floor(low / width) * width
+    bins = floor(Int, (high - start) / width) + 1
+    edges = collect(range(start; step = width, length = bins + 1))
+    counts = zeros(Int, bins)
+    for value in values
+        counts[clamp(searchsortedlast(edges, value), 1, bins)] += 1
+    end
+    return Dict{String,Any}("values" => values, "edges" => edges, "counts" => counts, "mean" => overall.mean)
+end
+
+function _cc_individual_report(sub, response, xcol, chart, opts, k, level, limits, show_lines)
     summary = Vector{Any}[]
     charts = ReportNode[_cc_chart_node(sub, response, xcol, kind, chart, opts, k, level; summary)
                         for kind in _CC_CHARTS[chart]]
@@ -306,21 +323,23 @@ function _cc_individual_report(sub, response, xcol, chart, opts, k, level, limit
         limit === nothing && continue
         push!(summary_rows, Any[name, limit])
         plot_options[lowercase(name)] = limit
-        get(opts, :show_spec_limits, false) && (individual.options[lowercase(name)] = limit)
+        show_lines && (individual.options[lowercase(name)] = limit)
     end
     details = ReportNode[TableNode(["Points plotted", "LCL", "Avg", "UCL", "Limits Sigma", "Subgroup Size"], summary;
                                    meta = Dict("presentation" => "control_summary"))]
-    if sigma > 0 && length(values) >= 2 && std(values) > 0
+    overall_sigma = length(values) >= 2 ? std(values) : NaN
+    if sigma > 0 && overall_sigma > 0
         mr2 = source == "average moving range" && get(opts, :range_span, 2) == 2
         within = QFStats.process_capability(values; lsl = lower, target, usl = upper, sigma, level,
             sigma_df = mr2 ? _cc_mr2_df(length(values)) : nothing)
-        overall = QFStats.process_capability(values; lsl = lower, target, usl = upper, level)
+        overall = !mr2 && sigma == overall_sigma ? within :
+            QFStats.process_capability(values; lsl = lower, target, usl = upper, sigma = overall_sigma, level)
         append!(summary_rows, [Any["N", overall.n], Any["Sample Mean", overall.mean],
             Any["Within Sigma", within.std], Any["Overall Sigma", overall.std],
             Any["Stability Index", overall.std / within.std]])
         plot_options["within_sigma"] = within.std
         plot_options["overall_sigma"] = overall.std
-        histogram = PlotNode(PlotSpec(:capability_histogram; data = Dict("values" => values), options = plot_options))
+        histogram = PlotNode(PlotSpec(:capability_histogram; data = _cc_histogram(values, overall), options = plot_options))
         outside = Vector{Any}[]
         lower === nothing || push!(outside, Any["Below LSL", overall.actual_pct_below, within.pct_below, overall.pct_below])
         upper === nothing || push!(outside, Any["Above USL", overall.actual_pct_above, within.pct_above, overall.pct_above])
@@ -335,8 +354,9 @@ function _cc_individual_report(sub, response, xcol, chart, opts, k, level, limit
             OutlineNode("Nonconformance", TableNode(["Portion", "Observed %", "Expected Within %", "Expected Overall %"], outside;
                 meta = Dict("presentation" => "nonconformance_pct")))]
         if get(opts, :normal_quantile_plot, false)
+            quantiles = [quantile(Normal(), (index - 0.5) / overall.n) for index in 1:overall.n]
             push!(children, OutlineNode("Normal Probability Plot", PlotNode(PlotSpec(:normal_quantile_plot;
-                data = Dict("values" => sort(values)), options = Dict("column" => String(response))))))
+                data = Dict("values" => sort(values), "quantiles" => quantiles), options = Dict("column" => String(response))))))
         end
         push!(details, OutlineNode("Process Capability Analysis", children; meta = Dict("layout" => "capability")))
     else
@@ -443,8 +463,9 @@ function _cc_parts(roles::RoleSpec, xcol, chart::Symbol, opts::Dict{Symbol,Any},
     haskey(opts, :sigma) && push!(parts, "Sigma( $(_cc_num(opts[:sigma])) )")
     haskey(opts, :range_span) && push!(parts, "Range Span( $(Int(opts[:range_span])) )")
     get(opts, :median_moving_range, false) && push!(parts, "Median Moving Range( 1 )")
+    get(opts, :levey_jennings_sigma, false) && push!(parts, "Levey Jennings Sigma( 1 )")
     get(opts, :auto_capability, true) || push!(parts, "Auto Capability( 0 )")
-    get(opts, :show_spec_limits, false) && push!(parts, "Show Spec Limits( 1 )")
+    haskey(opts, :show_spec_limits) && push!(parts, "Show Spec Limits( $(Int(opts[:show_spec_limits])) )")
     get(opts, :normal_quantile_plot, false) && push!(parts, "Normal Probability Plot( 1 )")
     t = get(opts, :tests, nothing)
     if t === true
@@ -481,6 +502,7 @@ function _run(::Val{:ControlChart}, dt::DataTable, roles::RoleSpec; level::Real 
     xcol = isempty(roles.x) ? nothing : roles.x[1]
     k = Float64(get(opts, :k, 3))
     k > 0 || throw(ArgumentError("K Sigma must be positive."))
+    attributes = get(dt.metadata, "desktop_columns", Dict())
     any(dt.row_states.excluded) && (dt = subset_table(dt; rows = findall(!, dt.row_states.excluded)))
     chart = _cc_default_chart(dt, roles, opts)
     haskey(_CC_CHARTS, chart) || throw(ArgumentError("Unknown chart :$chart; available: " *
@@ -497,7 +519,9 @@ function _run(::Val{:ControlChart}, dt::DataTable, roles::RoleSpec; level::Real 
             if chart in (:im, :imr) && get(opts, :phase, nothing) === nothing &&
                get(cap, :sigma, :chart) === :chart && (auto || haskey(opts, :capability))
                 limits = _pc_resolve_limits(col, Dict{Symbol,Any}(cap))
-                push!(kids, _cc_individual_report(sub, response, xcol, chart, opts, k, lvl, limits))
+                inherited = get(get(attributes, String(response), Dict()), "show_spec_lines", false) === true
+                show_lines = get(opts, :show_spec_limits, inherited)
+                push!(kids, _cc_individual_report(sub, response, xcol, chart, opts, k, lvl, limits, show_lines))
             else
                 for kind in _CC_CHARTS[chart]
                     push!(kids, _cc_chart_node(sub, response, xcol, kind, chart, opts, k, lvl))

@@ -519,7 +519,8 @@ function _degradation_kids(sub::DataTable, y::Symbol, time::Symbol, opts::Dict{S
                                 intercept = get(opts, :intercept, :different), slope = get(opts, :slope, :different),
                                 interval = get(opts, :interval, :none), alpha = get(opts, :alpha, 0.05),
                                 pooled = get(opts, :pooled, false), application = get(opts, :application, :repeated_measures),
-                                stability_alpha = get(opts, :stability_alpha, 0.25), confidence = get(opts, :confidence, level))
+                                stability_alpha = get(opts, :stability_alpha, 0.25), confidence = get(opts, :confidence, level),
+                                display_model = get(opts, :display_model, :auto))
     capture[] = res
     rows = Vector{Any}[]
     for p in res.paths
@@ -527,11 +528,18 @@ function _degradation_kids(sub::DataTable, y::Symbol, time::Symbol, opts::Dict{S
         push!(rows, Any["Slope[$(res.label)=$(p.unit)]", _val(p.slope), _val(p.slope_stderr)])
     end
     push!(rows, Any["Sigma", _val(res.sigma), missing], Any["Nparm", res.nparm, missing])
-    kids = ReportNode[PlotNode(PlotSpec(:degradation_plot;
-                                        data = Dict("units" => res.units, "fitted" => res.fitted, "rows" => res.rows),
-                                        options = Dict("upper_spec" => res.upper_spec, "lower_spec" => res.lower_spec,
-                                                       "y_scale" => String(res.y_scale), "time_scale" => String(res.time_scale),
-                                                       "y" => res.response, "time" => res.time, "label" => res.label))),
+    details = Dict{String,Any}("units" => res.units, "fitted" => res.fitted, "rows" => res.rows,
+        "times" => column(sub, time).data[res.rows], "observed" => column(sub, y).data[res.rows],
+        "labels" => string.(column(sub, Symbol(res.label)).data[res.rows]))
+    axes = Dict{String,Any}("upper_spec" => res.upper_spec, "lower_spec" => res.lower_spec,
+        "y_scale" => String(res.y_scale), "time_scale" => String(res.time_scale),
+        "y" => res.response, "time" => res.time, "label" => res.label)
+    if res.stability !== nothing
+        details["bands"] = res.stability.bands
+        axes["expiration"] = res.stability.expiration
+        axes["confidence"] = res.stability.confidence
+    end
+    kids = ReportNode[PlotNode(PlotSpec(:degradation_plot; data = details, options = axes)),
                       OutlineNode("Model Summary", TableNode(["Parameter", "Estimate", "Std Error"], rows;
                                                              meta = Dict("sse" => res.sse, "df_error" => res.df_error)))]
     if isfinite(res.upper_spec) || isfinite(res.lower_spec)
@@ -541,15 +549,16 @@ function _degradation_kids(sub::DataTable, y::Symbol, time::Symbol, opts::Dict{S
     end
     if res.stability !== nothing
         st = res.stability
-        sk = ReportNode[TextNode("level of $(st.alpha) has $(st.n_intercepts) intercepts and $(st.n_slopes) slopes. " *
-                                 "The model suggests the earliest crossing time at $(st.expiration) with " *
-                                 "$(_cc_num(100 * st.confidence)) percent confidence"),
-                        TextNode("ICH Guidelines indicate an expiration time of $(st.expiration)" *
-                                 (isempty(st.batch) ? "" : " ($(st.batch))"))]
-        tests = QFStats.EffectTest[st.slope_test]
-        st.intercept_test === nothing || push!(tests, st.intercept_test)
-        push!(sk, _effect_test_table(tests))
-        push!(kids, OutlineNode("Stability Test", sk))
+        crossing = isfinite(st.expiration) ? string(round(st.expiration; digits = 5)) : "not reached"
+        sk = ReportNode[TextNode("Recommended at α = $(st.alpha): $(st.recommended). Display: $(st.model)."),
+            TextNode("Earliest crossing ($(_cc_num(100 * st.confidence))% one-sided confidence): $crossing " * st.batch),
+            TableNode(["Display", "Model", "Earliest Crossing Time", "Batch", "SSE", "Error DF"],
+                [Any[model.model == st.model ? "●" : "", model.model, _val(model.expiration), model.batch,
+                     model.sse, model.df] for model in st.comparisons]),
+            OutlineNode("Model Comparisons", _effect_test_table([st.joint_test, st.intercept_test, st.slope_test]))]
+        insert!(kids, 2, OutlineNode("Stability Test", sk))
+        push!(kids, OutlineNode("Residuals by Time", PlotNode(PlotSpec(:degradation_plot;
+            data = merge(details, Dict("residuals" => res.residuals)), options = axes))))
     end
     append!(kids, _warning_nodes(res.warnings))
     return kids
@@ -557,18 +566,20 @@ end
 
 function _run(::Val{:Degradation}, dt::DataTable, roles::RoleSpec; level::Real = 0.95,
               options::AbstractDict = Dict{Symbol,Any}())
-    check_roles!(dt, roles; allow_by = true)
+    check_roles!(dt, roles; allow_by = true, allow_group = true)
     length(roles.y) == 1 || throw(ArgumentError("Degradation needs exactly one Y column."))
     length(roles.x) == 1 || throw(ArgumentError("Degradation needs exactly one X (Time) column."))
     0 < level < 1 || throw(ArgumentError("level must lie strictly between 0 and 1, got $level."))
     opts = Dict{Symbol,Any}(Symbol(k) => v for (k, v) in options)
     y = roles.y[1]; time = roles.x[1]
+    isempty(roles.group) || (opts[:label] = only(roles.group))
+    haskey(opts, :label) && length(unique([y, time, Symbol(opts[:label])])) != 3 &&
+        throw(ArgumentError("Response, time and batch must be distinct columns."))
     lvl = Float64(level)
     capture = Ref{Any}(nothing)
     root = _mv_by_root("Degradation", dt, roles, sub -> _degradation_kids(sub, y, time, opts, lvl, capture))
     app = get(opts, :application, :repeated_measures)
-    parts = String[_role_call(:Y, [y]), "Time( :$time )"]
-    haskey(opts, :label) && push!(parts, "Label( :$(Symbol(opts[:label])) )")
+    parts = String[_script_slot(:Y, [y]), _script_slot(:Time, [time]), _script_slot(:Label, [opts[:label]])]
     push!(parts, "Application( $(get(_DEG_APPLICATIONS, app, String(app))) )")
     haskey(opts, :upper_spec) && push!(parts, "Set Upper Spec Limit( $(_cc_num(opts[:upper_spec])) )")
     haskey(opts, :lower_spec) && push!(parts, "Set Lower Spec Limit( $(_cc_num(opts[:lower_spec])) )")
@@ -580,7 +591,11 @@ function _run(::Val{:Degradation}, dt::DataTable, roles::RoleSpec; level::Real =
                  "Slope( $(titlecase(String(get(opts, :slope, :different)))) ), " *
                  "Intercept( $(titlecase(String(get(opts, :intercept, :different)))) ) ) )")
     push!(parts, "Use Pooled MSE for Nonpoolable Model( $(get(opts, :pooled, false) ? 1 : 0) )")
-    isempty(roles.by) || push!(parts, _role_call(:By, roles.by))
+    if app === :stability
+        push!(parts, "Stability Alpha( $(get(opts, :stability_alpha, 0.25)) )", "Confidence( $(get(opts, :confidence, lvl)) )",
+              "Display Model( $(_script_literal(get(opts, :display_model, :auto))) )")
+    end
+    isempty(roles.by) || push!(parts, _script_slot(:By, roles.by))
     return AnalysisReport(:Degradation, Dict(:Y => roles.y, :X => roles.x, :By => roles.by, :result => capture[]), root;
                           script = [string("Degradation( ", join(parts, ", "), " );")])
 end

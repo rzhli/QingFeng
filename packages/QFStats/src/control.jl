@@ -139,6 +139,23 @@ function moving_range(x::AbstractVector; span::Integer = 2)
     return out
 end
 
+function _individual_sigma(values, span, median_range, sigma, source, ranges = nothing)
+    if sigma !== nothing
+        sigma > 0 || throw(ArgumentError("sigma must be positive."))
+        return Float64(sigma), "specified"
+    elseif source === :overall
+        length(values) >= 2 || throw(ArgumentError("The overall sigma needs at least two values."))
+        return std(values), "overall standard deviation (Levey Jennings)"
+    end
+    source === :range || throw(ArgumentError("Individual sigma_from must be :range or :overall."))
+    finite = filter(isfinite, ranges === nothing ? moving_range(values; span) : ranges)
+    isempty(finite) && throw(ArgumentError("Moving ranges need at least $(span) values."))
+    if median_range
+        return Statistics.median!(finite) / _median_range(span), "median moving range"
+    end
+    return mean(finite) / _range_constants(span)[1], "average moving range"
+end
+
 # Process sigma from subgroups: average of ranges / average of unbiased std devs / overall
 # (Levey Jennings); individual data use the (median) moving range of `range_span`.
 function _process_sigma(data::Vector{Vector{Float64}}; sigma = nothing, from::Symbol = :range,
@@ -151,14 +168,7 @@ function _process_sigma(data::Vector{Vector{Float64}}; sigma = nothing, from::Sy
     sizes = length.(data)
     if from === :range
         if all(==(1), sizes)
-            x = reduce(vcat, data)
-            mr = filter(isfinite, moving_range(x; span = range_span))
-            isempty(mr) && throw(ArgumentError("Moving ranges need at least $(range_span) values."))
-            if median_range
-                s = Statistics.median(mr) / _median_range(range_span)
-                return s, "median moving range"
-            end
-            return mean(mr) / _range_constants(range_span)[1], "average moving range"
+            return _individual_sigma(reduce(vcat, data), range_span, median_range, sigma, from)
         end
         rs = Float64[(maximum(d) - minimum(d)) / _range_constants(length(d))[1] for d in data if length(d) >= 2]
         isempty(rs) && throw(ArgumentError("The range-based sigma needs a subgroup with at least two values."))
@@ -394,22 +404,20 @@ function s_chart(values::AbstractVector, groups = nothing; sample_size = nothing
 end
 
 """
-    individual_chart(values; labels, k = 3, sigma, range_span = 2, median_moving_range = false, center,
+    individual_chart(values; labels, k = 3, sigma, sigma_from = :range, range_span = 2, median_moving_range = false, center,
                      tests, westgard)
 
 Individual Measurement chart: limits center ± k σ̂ with σ̂ = the average moving range of
-`range_span` / d2 (or the median moving range / d4).
+`range_span` / d2 (or the median moving range / d4). `sigma_from = :overall` uses the sample standard deviation.
 """
-function individual_chart(values::AbstractVector; labels = nothing, k::Real = 3, sigma = nothing,
+function individual_chart(values::AbstractVector; labels = nothing, k::Real = 3, sigma = nothing, sigma_from::Symbol = :range,
                           range_span::Integer = 2, median_moving_range::Bool = false, center = nothing,
                           tests = nothing, westgard = nothing)
     x = Float64[v for v in values if v isa Real && isfinite(v)]
     isempty(x) && throw(ArgumentError("No data to chart."))
     lab = labels === nothing ? Any[i for i in eachindex(x)] : Any[l for l in labels]
     length(lab) == length(x) || throw(ArgumentError("labels must have one entry per charted value."))
-    data = [[v] for v in x]
-    σ, src = _process_sigma(data; sigma = sigma, from = :range, range_span = range_span,
-                            median_range = median_moving_range)
+    σ, src = _individual_sigma(x, range_span, median_moving_range, sigma, sigma_from)
     μ = center === nothing ? mean(x) : Float64(center)
     n = length(x)
     ss = fill(σ, n)
@@ -418,23 +426,22 @@ function individual_chart(values::AbstractVector; labels = nothing, k::Real = 3,
 end
 
 """
-    moving_range_chart(values; labels, k = 3, sigma, range_span = 2, median_moving_range = false, tests,
+    moving_range_chart(values; labels, k = 3, sigma, sigma_from = :range, range_span = 2, median_moving_range = false, tests,
                        westgard)
 
 Moving Range chart: statistic MRᵢ over `range_span` values, center d2 σ̂, limits center ± k d3 σ̂
 (lower limit clipped at 0).
 """
-function moving_range_chart(values::AbstractVector; labels = nothing, k::Real = 3, sigma = nothing,
+function moving_range_chart(values::AbstractVector; labels = nothing, k::Real = 3, sigma = nothing, sigma_from::Symbol = :range,
                             range_span::Integer = 2, median_moving_range::Bool = false, tests = nothing,
                             westgard = nothing)
     x = Float64[v for v in values if v isa Real && isfinite(v)]
     isempty(x) && throw(ArgumentError("No data to chart."))
     lab = labels === nothing ? Any[i for i in eachindex(x)] : Any[l for l in labels]
     length(lab) == length(x) || throw(ArgumentError("labels must have one entry per charted value."))
-    σ, src = _process_sigma([[v] for v in x]; sigma = sigma, from = :range, range_span = range_span,
-                            median_range = median_moving_range)
-    d2, d3 = _range_constants(range_span)
     mr = moving_range(x; span = range_span)
+    σ, src = _individual_sigma(x, range_span, median_moving_range, sigma, sigma_from, mr)
+    d2, d3 = _range_constants(range_span)
     n = length(x)
     center = fill(d2 * σ, n)
     ss = fill(d3 * σ, n)

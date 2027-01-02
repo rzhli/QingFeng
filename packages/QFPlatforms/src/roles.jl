@@ -30,6 +30,10 @@ end
 
 isempty_role(role::Vector{Symbol}) = isempty(role)
 
+_script_literal(value) = "\"" * replace(string(value), "\\" => "\\\\", "\"" => "\\\"") * "\""
+_script_column(name) = occursin(r"^[a-zA-Z_]\w*$", string(name)) ? ":$name" : ":Name( $(_script_literal(name)) )"
+_script_slot(label, names) = "$label( " * join(_script_column.(names), ", ") * " )"
+
 """
     check_roles!(dt, roles; allow_weight = false, ...)
 

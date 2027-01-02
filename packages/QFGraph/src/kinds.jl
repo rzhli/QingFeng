@@ -551,10 +551,22 @@ function _draw!(fig, ::Val{:control_chart}, spec, data)
     colors = get(spec.data, "row_colors", Int[])
     individual = length(markers) == length(colors) == n && n > 0
     ax = Axis(fig[1, 1]; xlabel = individual ? "Subgroup" : "Sample", ylabel = string(_opt(spec, "ylabel", "")),
+              xgridvisible = _opt(spec, "show_grid", true), ygridvisible = _opt(spec, "show_grid", true),
               title = individual ? "" : string(_opt(spec, "kind", "")) * " Chart")
     n <= 30 && length(labels) == n && (ax.xticks = (idx, labels))
     connect = _opt(spec, "connect_line", true)
     points = _opt(spec, "show_points", true)
+    if _opt(spec, "zones", false) || _opt(spec, "shade_zones", false)
+        sigma = _nanfloats(_dat(spec, "sigma"))
+        for side in (-1, 1), zone in 1:3
+            edge = center .+ (side * zone) .* sigma
+            if _opt(spec, "shade_zones", false)
+                inner = center .+ (side * (zone - 1)) .* sigma
+                band!(ax, idx, min.(inner, edge), max.(inner, edge); color = ((:seagreen, :gold, :crimson)[zone], 0.09))
+            end
+            zone < 3 && _opt(spec, "zones", false) && lines!(ax, idx, edge; color = :gray, linestyle = :dot)
+        end
+    end
     if individual
         connect && lines!(ax, idx, stat; color = :gray)
         shapes = [marker == 3 ? :utriangle : :circle for marker in markers]
@@ -564,9 +576,11 @@ function _draw!(fig, ::Val{:control_chart}, spec, data)
         connect && lines!(ax, idx, stat; color = _color(1))
         points && scatter!(ax, idx, stat; color = _color(1), markersize = 6)
     end
-    lines!(ax, idx, center; color = :green, label = "Avg")
-    lines!(ax, idx, lcl; color = :red, linestyle = individual ? :solid : :dash, label = "LCL")
-    lines!(ax, idx, ucl; color = :red, linestyle = individual ? :solid : :dash, label = "UCL")
+    _opt(spec, "show_center", true) && lines!(ax, idx, center; color = :green, label = "Avg")
+    _opt(spec, "show_lower", true) && lines!(ax, idx, lcl; color = :red, linestyle = individual ? :solid : :dash, label = "LCL")
+    _opt(spec, "show_upper", true) && lines!(ax, idx, ucl; color = :red, linestyle = individual ? :solid : :dash, label = "UCL")
+    reference = _opt(spec, "extra_limit", nothing)
+    reference isa Real && isfinite(reference) && hlines!(ax, [reference]; color = :steelblue)
     show_specs = false
     for (key, label) in (("lsl", "LSL"), ("usl", "USL"), ("target", "Target"))
         limit = _opt(spec, key, nothing)
@@ -617,7 +631,7 @@ function _draw!(fig, ::Val{:capability_histogram}, spec, data)
     col = string(_opt(spec, "column", ""))
     density = !isempty(v) && haskey(spec.options, "within_sigma") && haskey(spec.options, "overall_sigma")
     ax = Axis(fig[1, 1]; xlabel = col, ylabel = density ? "Density" : "Count", title = "Capability: " * col)
-    isempty(v) || hist!(ax, v; bins = _bins(length(v)), normalization = density ? :pdf : :none,
+    isempty(v) || hist!(ax, v; bins = get(spec.data, "edges", _bins(length(v))), normalization = density ? :pdf : :none,
                         color = (:seagreen, 0.32), strokewidth = 1, strokecolor = :gray)
     lsl = _opt(spec, "lsl", NaN)
     target = _opt(spec, "target", NaN)
@@ -912,6 +926,34 @@ end
 
 function _draw!(fig, ::Val{:degradation_plot}, spec, data)
     yname = string(_opt(spec, "y", "")); tname = string(_opt(spec, "time", "")); lname = string(_opt(spec, "label", ""))
+    if haskey(spec.data, "bands")
+        residual = haskey(spec.data, "residuals")
+        values = _nanfloats(_dat(spec, residual ? "residuals" : "observed"))
+        times = _nanfloats(_dat(spec, "times"))
+        labels = _dat(spec, "labels")
+        percent = round(100 * _opt(spec, "confidence", 0.95); digits = 2)
+        ax = Axis(fig[1, 1]; xlabel = tname, ylabel = residual ? "Residual" : yname,
+                  title = residual ? "Residuals by Time" : "Stability · $percent% one-sided bounds")
+        for (index, unit) in enumerate(_dat(spec, "units"))
+            keep = labels .== unit
+            color = _color(index)
+            scatter!(ax, times[keep], values[keep]; color, markersize = 7, label = unit)
+            residual && continue
+            bounds = _dat(spec, "bands")[index]
+            band!(ax, bounds.time, bounds.low, bounds.high; color = (color, 0.15))
+            lines!(ax, bounds.time, bounds.fitted; color, linewidth = 2)
+        end
+        if residual
+            hlines!(ax, [0.0]; color = :grey, linestyle = :dash)
+        else
+            limits = filter(isfinite, [_opt(spec, "upper_spec", NaN), _opt(spec, "lower_spec", NaN)])
+            isempty(limits) || hlines!(ax, limits; color = :red, linestyle = :dash)
+            expiration = _opt(spec, "expiration", NaN)
+            isfinite(expiration) && vlines!(ax, [expiration]; color = :black, linestyle = :dot)
+        end
+        axislegend(ax; position = :rt)
+        return ax
+    end
     (isempty(yname) || isempty(tname) || isempty(lname)) && throw(NeedsData("needs the y, time and label column names in the spec"))
     y = _nanfloats(_column(data, yname)); t = _nanfloats(_column(data, tname)); u = _labels(_column(data, lname))
     rows = Int.(_dat(spec, "rows")); fitted = _nanfloats(_dat(spec, "fitted"))
@@ -1292,7 +1334,14 @@ function _draw!(fig, ::Val{:fit_curve_plot}, spec, data)
     ax = Axis(fig[1, 1]; xlabel = string(_opt(spec, "xlabel", "X")),
               ylabel = string(_opt(spec, "ylabel", "Y")),
               title = string(_opt(spec, "title", "Fit Curve")))
-    scatter!(ax, x, y; color = :black, markersize = 6, label = "Data")
+    if haskey(spec.data, "groups")
+        for (index, label) in enumerate(names)
+            keep = _dat(spec, "groups") .== label
+            scatter!(ax, x[keep], y[keep]; color = _color(index), markersize = 6)
+        end
+    else
+        scatter!(ax, x, y; color = :black, markersize = 6, label = "Data")
+    end
     for (i, nm) in enumerate(names)
         cy = _nanfloats(curves[i])
         length(cy) == length(gx) && lines!(ax, gx, cy; color = _color(i), linewidth = 2, label = nm)

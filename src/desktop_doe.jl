@@ -97,6 +97,7 @@ function _desktop_design_spec(request)
     rawr = get(request, "responses", Any[])
     rawr isa AbstractVector && length(rawr) <= 50 || throw(ArgumentError("Specify at most 50 responses."))
     responses = QFStats.DOEResponse[]
+    target_limits = Dict{String,ResponseLimits}()
     for raw in rawr
         raw isa AbstractDict || throw(ArgumentError("Each response must be an object."))
         name = _desktop_string(raw, "name")
@@ -105,6 +106,18 @@ function _desktop_design_spec(request)
         imp = _doe_number(raw, "importance"; optional = true)
         isnan(lo) || isnan(hi) || lo < hi || throw(ArgumentError("$name: lower limit must be less than upper limit."))
         isnan(imp) || imp > 0 || throw(ArgumentError("$name: importance must be positive."))
+        if goal === :match_target
+            middle, low_d, mid_d, high_d = map(("middle", "low_d", "mid_d", "high_d")) do key
+                value = _doe_number(raw, key; optional = true)
+                isnan(value) ? nothing : value
+            end
+            if !all(isnothing, (middle, low_d, mid_d, high_d))
+                middle = something(middle, (lo + hi) / 2)
+                lo < middle < hi || throw(ArgumentError("$name: enter lower < target < upper."))
+                target_limits[name] = ResponseLimits(goal = "Match Target", lower = lo, middle = middle, upper = hi,
+                    importance = isnan(imp) ? nothing : imp, low_d = low_d, mid_d = mid_d, high_d = high_d)
+            end
+        end
         for key in ("detection_lower", "detection_upper")
             _doe_number(raw, key; optional = true)
         end
@@ -195,7 +208,7 @@ function _desktop_design_spec(request)
     end
     parameters = _count_parameters(factors, all_terms, min_runs)
     parameters <= 100 || throw(ArgumentError("This desktop builder currently supports at most 100 model parameters."))
-    return (; factors, responses, terms, possible_terms, all_terms, aliases, parameters, min_runs, rec_runs, has_mixture, mix_idx, block_size)
+    return (; factors, responses, target_limits, terms, possible_terms, all_terms, aliases, parameters, min_runs, rec_runs, has_mixture, mix_idx, block_size)
 end
 
 function _desktop_disallowed_predicate(source, factors)
@@ -541,6 +554,41 @@ function _desktop_design_explore(request)
     return Dict("results" => results)
 end
 
+function _sample_design_runs(table, samples, references, model)
+    samples == 1 && references == 0 && return table
+    runs = n_rows(table)
+    total = (runs + references) * samples
+    total <= 100_000 && total * (n_cols(table) + 2) <= 5_000_000 ||
+        throw(ArgumentError("Reduce the sample count to at most 100000 rows and 5 million cells."))
+    any(name -> has_column(table, name), ("Run ID", "Sample ID")) &&
+        throw(ArgumentError("Reserve Run ID and Sample ID for within-run sampling."))
+    ids = vcat(["R" * lpad(index, 2, '0') for index in 1:references], ["A" * lpad(index, 2, '0') for index in 1:runs])
+    columns = Column[Column("Run ID", repeat(ids; inner = samples); modeling_type = :Nominal),
+                     Column("Sample ID", repeat(collect(1:samples), length(ids)); modeling_type = :Nominal)]
+    for source in table.columns
+        data = repeat(source.data; inner = samples)
+        references > 0 && (data = vcat(fill(missing, references * samples), data))
+        push!(columns, Column(source.name, data, source.modeling_type, source.data_type, source.properties))
+    end
+    result = DataTable(table.name; columns, table_variables = table.table_variables,
+                       table_scripts = table.table_scripts, metadata = table.metadata)
+    terms = vcat(model.terms, get(model.info, :possible_terms, QFStats.ModelTerm[]))
+    fixed = filter(!QFStats._is_intercept, terms)
+    if samples > 1 && !haskey(model.info, :random_blocks) && !isempty(model.responses) && !isempty(fixed) && runs > length(terms) &&
+       all(factor -> factor.kind in (:mixture, :continuous), model.factors) &&
+       all(term -> !term.scheffe && sum(term.powers) <= 10, fixed)
+        effects = [[model.factors[index].name for (index, power) in zip(term.factors, term.powers) for _ in 1:power] for term in fixed]
+        attributes = [length(effect) == 1 && QFStats._mixture_column(result, only(effect)) ? ["mixture"] : String[] for effect in effects]
+        setup = Dict{String,Any}("y" => [response.name for response in model.responses], "by" => String[],
+            "effects" => effects, "effect_attributes" => attributes, "random_effect" => "Run ID",
+            "no_intercept" => length(terms) == length(fixed), "unbounded" => true, "level" => 0.95,
+            "emphasis" => "minimal_report")
+        result.metadata["desktop_fit_model"] = setup
+        push!(result.table_scripts, TableScript("Random Intercept (REML)", _desktop_fit_model_script(setup)))
+    end
+    return result
+end
+
 function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idref = _DESKTOP_DESIGN_ID)
     operation == "custom_design_explore" && return _desktop_design_explore(request)
     if operation == "custom_design_table"
@@ -550,6 +598,10 @@ function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idr
         order = Symbol(_desktop_string(request, "run_order"; default = "randomize"))
         save_x = _desktop_boolean(request, "save_x"; default = false)
         include_order = _desktop_boolean(request, "include_order"; default = false)
+        samples = _desktop_integer(request, "samples_per_run"; default = 1, min = 1, max = 1000)
+        references = _desktop_integer(request, "reference_runs"; default = 0, max = 100)
+        (samples > 1 || references > 0) && _desktop_boolean(request, "simulate_responses"; default = false) &&
+            throw(ArgumentError("Run-level simulation cannot supply independent within-run measurements."))
         res = saved.result
         permutation = QFStats._run_permutation(res.rows, order, saved.seed)
         rows, patterns = res.rows[permutation], res.patterns[permutation]
@@ -562,6 +614,9 @@ function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idr
         # strict JSON. Preserve absence as null so the generated table saves.
         for response in table.metadata["doe"]["responses"], key in ("lower", "upper", "importance")
             isfinite(response[key]) || (response[key] = nothing)
+        end
+        for (name, limits) in saved.target_limits
+            set_property!(table, name, limits)
         end
         for f in res.factors
             f.kind == :discrete_numeric && set_modeling_type!(table, f.name, :Nominal)
@@ -581,14 +636,16 @@ function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idr
         include_order && add_column!(table, Column("Run Order", collect(1:length(rows))))
         table.metadata["custom_design_spec"] = deepcopy(saved.request)
         simulation = _desktop_design_simulate!(table, rows, saved, request)
+        table = _sample_design_runs(table, samples, references, res)
         table.metadata["custom_design_output"] = merge(Dict{String,Any}("run_order" => string(order), "save_x" => save_x,
             "include_order" => include_order, "base_runs" => get(res.info, :base_runs, length(rows)),
             "center_points" => get(res.info, :center_points, 0), "replicates" => get(res.info, :replicates, 0),
-            "total_runs" => length(rows)), simulation)
+            "samples_per_run" => samples, "reference_runs" => references, "total_runs" => length(rows)), simulation)
         SESSION[] = Session(table, table.name, [script])
         _DESKTOP_OFFSET[] = 0
         _desktop_clear_report!()
-        return "Created Custom Design: $(n_rows(table)) runs."
+        samples == 1 && references == 0 && return "Created Custom Design: $(length(rows)) runs."
+        return "Created Custom Design: $(length(rows)) design runs, $references reference runs, $(n_rows(table)) rows."
     end
     evaluating = operation == "custom_design_evaluate"
     expected_supplied = haskey(request, "expected_responses")
@@ -680,7 +737,7 @@ function _desktop_custom_design(request, operation; state = _DESKTOP_DESIGN, idr
     evaluating || (idref[] += 1)
     seconds = evaluating ? previous.seconds : time() - started
     saved_request = merge(request, Dict{String,Any}("coefficients" => copy(coefficients)))
-    state[] = (id = idref[], result = res, seed, seconds, request = deepcopy(saved_request))
+    state[] = (id = idref[], result = res, seed, seconds, request = deepcopy(saved_request), target_limits = spec.target_limits)
     preview = _desktop_design_preview(res, idref[], seconds, ev, variance)
     if haskey(res.info, :random_blocks)
         push!(preview["columns"], "Random Block")

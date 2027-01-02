@@ -76,6 +76,13 @@ using Statistics
         @test sp3.sigma ≈ mean(mr3) / control_constants(3).d2
         lj = levey_jennings_chart(x)
         @test lj.sigma ≈ std(x) && lj.ucl[1] ≈ mean(x) + 3 * std(x)
+        overall_im = individual_chart(x; sigma_from = :overall)
+        overall_mr = moving_range_chart(x; sigma_from = :overall)
+        @test overall_im.sigma_source == overall_mr.sigma_source == lj.sigma_source
+        @test overall_im.ucl ≈ lj.ucl && overall_mr.center[1] ≈ d2 * std(x)
+        @test isequal(overall_mr.statistic, mr.statistic)
+        @test moving_range_chart(x; median_moving_range = true).sigma ≈ med.sigma
+        @test_throws ArgumentError individual_chart(x; sigma_from = :invalid)
         g = repeat(1:5; inner = 2)
         lj2 = levey_jennings_chart(x, g)
         @test lj2.statistic ≈ [mean(x[g .== i]) for i in 1:5] && lj2.ucl[1] ≈ mean(x) + 3 * std(x) / sqrt(2)

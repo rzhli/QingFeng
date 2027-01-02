@@ -26,10 +26,11 @@
 ## Highlights
 
 - **Comprehensive Design of Experiments (DOE)**
-  - Custom Design (D-Optimal / I-Optimal coordinate exchange, linear constraints, covariates, hard/very-hard factor changes, Power & FDS & Color Map on Correlations diagnostics)
+  - Custom Design: D- and I-optimal coordinate exchange, constraints, covariates, hard-to-change factors, mixture × process terms, samples per run, reference runs, power, FDS and correlation diagnostics
   - Easy DOE (Guided & Flexible end-to-end DOE workflow), Augment Design, Definitive Screening Design & Fit
   - Classical & Special Purpose: **Full Factorial** (multi-level continuous & categorical, Units, Response Limits), Screening / Fractional Factorial / Plackett-Burman, Response Surface (CCD / Box-Behnken), Mixture, Taguchi Arrays, Choice, MaxDiff, Covering Arrays, Space Filling, Constant Stress ALT, Nonlinear, BIBD, MSA, Group Orthogonal Supersaturated, and 18 Sample Size & Power Explorers
 - **102 Analytical & Graphical Platforms**
+  - **Control Chart Builder**: drag columns into a live preview, inspect paired Individuals and Moving Range (I-MR) charts, and view process capability alongside the charts when the response has specification limits. The charts stay interactive after **Done**.
   - **Core & Regression**: Distribution (25+ continuous/discrete families, Fit All, GoF), Fit Y by X, Fit Model (Standard Least Squares, Stepwise, MANOVA, Logistic, GLM, Parametric Survival, Proportional Hazards)
   - **Interactive Multi-Response Profilers** inside Fit Least Squares & Standalone Formula Profilers:
     - Compact, corner-resizable **Prediction Profiler** with 95% confidence bands (including `Vec Quadratic` SE formula compilation), draggable factor hairlines, vertical rotated response titles, smooth monotone Hermite & Gaussian **Desirability** curves, **Variable Importance (Independent Uniform Inputs)** via Gauss-Legendre + Halton QMC with red-triangle reorder/colorize menus, **Marginal Model Plots** with real table data & row-state outlier markers, and Remembered Settings
@@ -44,6 +45,19 @@
   - Built-in **QingFeng Script** & **Julia Script** editors with live Scripting Index, Code Snippets, Bracket Balance, Block Folding, and Step-by-Step Script Debugger
 
 ---
+
+## Try the pharmaceutical examples
+
+In **Home → Sample Index**, filter for `pharma-` and double-click a table. Expand **Scripts → QingFeng** to run the examples, or follow the [walkthrough with video timestamps](examples/README.md#5-pharmaceutical-sciences--药学统计教学).
+
+| Table | What to try |
+| --- | --- |
+| [Tablet production](examples/pharma-tablet-production.qf) | Click **✳** beside `Dissolution` to inspect the lower specification limit of 70. In **Analyze → Quality and Process → Control Chart Builder**, drag in `Dissolution`. Compare the 14 of 90 observations below specification with the control limits estimated from the data. |
+| [Dissolution DOE](examples/pharma-dissolution-doe.qf) | Reopen **Design → DOE Dialog** in **Custom Design** or analyze the recorded responses with a random intercept, F2 similarity or Weibull growth curves. The six tablets in each run are subsamples, not independent runs. |
+| [Bioassay](examples/pharma-bioassay.qf) | Fit grouped four-parameter logistic curves and compare relative potency against `standard`. |
+| [Stability](examples/pharma-stability.qf) | Compare batch regression models and find where a one-sided confidence bound reaches the specification limit. |
+
+In the control chart, drag to pan, scroll to zoom, **Shift+drag** to zoom into a rectangle, or double-click to reset the axes. Right-click **Limits → Sigma** to switch between Moving Range, Median Moving Range and Levey Jennings. **Done** reuses a valid preview when the data and analysis settings match. Static images are generated on demand for **Full Report** or HTML export.
 
 ## Architecture
 
@@ -68,7 +82,7 @@ flowchart TB
         Data["QFData\nDataTable · .qf Arrow IPC · Formulas · 13 Table Ops"]
         Stats["QFStats\nStatsBase · Distributions · Optim · GLM · MultivariateStats · Clustering · [weakdep: Turing]"]
         Platforms["QFPlatforms\n102 Analysis, Graph & DOE Platforms"]
-        Graph["QFGraph\n60 CairoMakie 2D/3D/Ternary Plot Renderers"]
+        Graph["QFGraph\n62 CairoMakie Plot Types"]
         Script["QFScript\nParser · Interpreter · Platform Replay"]
         Doc["QFDoc\nJournals · Projects · Workflows · Notebooks · Apps · Add-Ins"]
         Conn["QFConnectors\nCSV · XLSX · SQLite · PostgreSQL · ODBC · HDF5 · Parquet"]
@@ -100,13 +114,13 @@ QingFeng/
 │   ├── QFData/            `DataTable`, Arrow `.qf` I/O, formula engine, 13 table ops
 │   ├── QFStats/           Statistical & DOE numerical kernels + lazy `QFStatsTuringExt`
 │   ├── QFPlatforms/       102 statistical, quality, reliability, predictive & DOE platforms
-│   ├── QFGraph/           60 CairoMakie plot renderers (PNG / SVG / PDF)
+│   ├── QFGraph/           62 CairoMakie plot types (PNG / SVG / PDF)
 │   ├── QFScript/          Script parser, interpreter & platform replay
 │   ├── QFDoc/             Journals, projects, workflows, notebooks, dashboards & add-ins
 │   └── QFConnectors/      Excel, SQLite, PostgreSQL, ODBC, HDF5 & Parquet connectors
 ├── scripts/                 Build, launch, test, sysimage & release packaging scripts
 ├── test/                    Root integration & desktop bridge tests
-├── examples/                Sample tables and bioprocess case studies
+├── examples/                Sample tables, bioprocess and pharmaceutical case studies
 └── docs/                    Roadmap (`ROADMAP.md` / `ROADMAP_CN.md`) & technical specs
 ```
 
@@ -175,7 +189,7 @@ println(render_text(rep))
 
 ## Roadmap & What's Next
 
-See the full bilingual roadmap in **[docs/ROADMAP.md](docs/ROADMAP.md)** / **[docs/ROADMAP_CN.md](docs/ROADMAP_CN.md)** for completed phases (`P0`–`P8`) and planned `v0.0.2` → `v1.0.0` milestones.
+See the [English roadmap](docs/ROADMAP.md) or [Chinese roadmap](docs/ROADMAP_CN.md) for current desktop features, limitations and milestones from `v0.0.2` to `v1.0.0`.
 
 ---
 

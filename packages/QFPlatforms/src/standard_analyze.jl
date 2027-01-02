@@ -432,11 +432,15 @@ end
 
 function _run(::Val{:FitCurve}, dt::DataTable, roles::RoleSpec;
               options::AbstractDict = Dict{Symbol,Any}())
-    check_roles!(dt, roles; allow_by = true)
+    check_roles!(dt, roles; allow_by = true, allow_group = true)
+    length(roles.group) <= 1 || throw(ArgumentError("Fit Curve takes one Group column."))
+    haskey(options, :mode) && return _profile_curve_report(dt, roles, options)
     (length(roles.y) == 1 && length(roles.x) == 1) ||
         throw(ArgumentError("Fit Curve requires one continuous Y column and one continuous X column."))
     (_is_continuous(dt, roles.y[1]) && _is_continuous(dt, roles.x[1])) ||
         throw(ArgumentError("Fit Curve requires continuous numeric X and Y columns."))
+    isempty(roles.group) || return _assay_report(dt, roles, options)
+    isempty(options) || throw(ArgumentError("Assign a Group column for Logistic 4P."))
     children = ReportNode[]
     for (suffix, sub) in by_groups(dt, roles.by)
         keep = _graph_finite_rows(sub, [roles.x[1], roles.y[1]])
@@ -465,5 +469,5 @@ function _run(::Val{:FitCurve}, dt::DataTable, roles::RoleSpec;
     end
     return AnalysisReport(:FitCurve, Dict(:Y => roles.y, :X => roles.x, :By => roles.by),
                           OutlineNode("Fit Curve", children);
-                          script = [string("Fit Curve( ", join(roles_script(roles), ", "), " );")])
+                          script = [_fit_curve_script(roles)])
 end

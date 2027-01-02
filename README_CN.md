@@ -26,10 +26,11 @@
 ## 核心特性
 
 - **完整的实验设计（DOE）体系**
-  - **定制设计（Custom Design）**：D-最优 / I-最优坐标交换、线性约束、协变量因子、难改/极难改因子、功效分析、FDS 预测方差分布与相关性色图诊断
+  - **定制设计（Custom Design）**：D-最优 / I-最优坐标交换、线性约束、协变量因子、难改/极难改因子、混料 × 工艺交互项、每次试验的取样数、参比试验数、功效分析、FDS 预测方差分布与相关性色图诊断
   - **轻松实验设计（Easy DOE）**：引导式与灵活模式全流程设计、扩充设计（Augment Design）、确定性筛选设计（DSD）与拟合
   - **经典与特殊目的设计**：**完全析因设计**（多水平连续/分类因子、单位、响应限值与可调列宽表格）、筛选/部分析因/Plackett-Burman、响应曲面（CCD / Box-Behnken）、混料设计、田口数组、选择设计、MaxDiff、覆盖阵列、空间填充、恒定应力 ALT、非线性设计、BIBD、MSA 设计、组正交超饱和设计，以及 18 项样本量与功效分析器
 - **102 个统计与图形分析平台**
+  - **控制图生成器**：拖入列即可预览单值与移动极差图（I-MR）。响应列有规格限时，可在图旁查看过程能力分析。单击 **完成** 后仍可直接操作图形。
   - **基础统计与回归建模**：分布（25+ 连续/离散分布族、一键全部拟合、拟合优度检验）、以 X 拟合 Y、拟合模型（标准最小二乘、逐步回归、MANOVA、Logistic 回归、广义线性模型 GLM、参数生存、比例风险）
   - **最小二乘与独立公式报告内嵌多响应交互式刻画器**：
     - 紧凑且支持右下角拖动缩放的**预测刻画器（Prediction Profiler）**：含 95% 置信带（支持 `Vec Quadratic` 标准误公式编译）、可拖动因子垂线、竖排加粗响应标题、平滑三次 Hermite 与高斯**意愿函数（Desirability）**曲线、基于 Gauss-Legendre + Halton QMC 的**变量重要性（独立均匀输入）**与红三角重排/着色菜单、带真实数据点与异常值标记的**边际模型图（Marginal Model Plots）**以及“记住的设置”对比表
@@ -44,6 +45,19 @@
   - 内置 **QingFeng 脚本** 与 **Julia 脚本** 编辑器，配备实时脚本索引、代码段库、括号匹配、代码块折叠与逐句脚本调试器
 
 ---
+
+## 试用药学统计案例
+
+在 **首页 → 样本索引** 搜索 `pharma-`，双击打开数据表。展开 **脚本 → QingFeng** 可直接运行示例，也可按[案例指南和视频时间点](examples/README.md#5-pharmaceutical-sciences--药学统计教学)逐步操作。
+
+| 数据表 | 建议操作 |
+| --- | --- |
+| [片剂生产](examples/pharma-tablet-production.qf) | 单击 `Dissolution` 旁的 **✳**，查看规格下限 70。在 **分析 → 质量和过程 → 控制图生成器** 中拖入该列。90 条记录中有 14 条低于规格下限，注意区分规格限和由数据估计的控制限。 |
+| [溶出度试验设计](examples/pharma-dissolution-doe.qf) | 通过 **Design → DOE Dialog** 在通用的 **定制设计** 中重新打开方案，或直接用实测数据分析随机截距、F2 相似度和 Weibull 生长曲线。每批 6 片是批内取样，不是 6 次独立试验。 |
+| [生物测定](examples/pharma-bioassay.qf) | 分组拟合四参数 Logistic 曲线，以 `standard` 为参比比较相对效价。 |
+| [稳定性检验](examples/pharma-stability.qf) | 比较不同批次的回归模型，查看单侧置信界何时到达规格限。 |
+
+在控制图内拖动可平移，滚轮可缩放，按住 **Shift** 拖框可局部放大，双击可复位坐标轴。右键选择 **控制限 → Sigma**，可切换移动极差、移动极差中位数或 Levey Jennings。数据和分析设置未变时，**完成** 会复用仍有效的预览；切换到 **完整报告** 或导出 HTML 时才按需生成静态图。
 
 ## 系统架构
 
@@ -68,7 +82,7 @@ flowchart TB
         Data["QFData\nDataTable · .qf Arrow IPC · 公式引擎 · 13 项表操作"]
         Stats["QFStats\n基于 StatsBase/Distributions/Optim/GLM/MultivariateStats/Clustering/[weakdep: Turing]"]
         Platforms["QFPlatforms\n102 个分析、图形与 DOE 平台"]
-        Graph["QFGraph\n60 种 CairoMakie 2D/3D/三元图渲染器"]
+        Graph["QFGraph\n62 种 CairoMakie 图形"]
         Script["QFScript\n脚本词法/语法解析 · 解释执行 · 平台回放"]
         Doc["QFDoc\n记录 · 项目 · 工作流 · 笔记本 · 应用/仪表板 · 插件"]
         Conn["QFConnectors\nCSV · XLSX · SQLite · PostgreSQL · ODBC · HDF5 · Parquet"]
@@ -100,13 +114,13 @@ QingFeng/
 │   ├── QFData/            `DataTable`、`.qf` Arrow I/O、公式求值与 13 项表操作
 │   ├── QFStats/           统计与实验设计数值内核 + 按需加载 `QFStatsTuringExt`
 │   ├── QFPlatforms/       102 个统计、质量、可靠性、预测与 DOE 平台
-│   ├── QFGraph/           60 种 CairoMakie 图形渲染器（PNG / SVG / PDF）
+│   ├── QFGraph/           62 种 CairoMakie 图形（PNG / SVG / PDF）
 │   ├── QFScript/          脚本解析器、解释器与平台脚本回放
 │   ├── QFDoc/             记录、项目、工作流、笔记本、仪表板与插件包
 │   └── QFConnectors/      Excel、SQLite、PostgreSQL、ODBC、HDF5 与 Parquet 连接器
 ├── scripts/                 构建、启动、测试、sysimage 与跨平台安装包打包脚本
 ├── test/                    根包集成测试与桌面桥接单测
-├── examples/                示例数据集与生物工艺案例
+├── examples/                示例数据集、生物工艺与药学统计案例
 └── docs/                    中英文开发路线图（`ROADMAP.md` / `ROADMAP_CN.md`）与设计规格
 ```
 

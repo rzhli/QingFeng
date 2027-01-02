@@ -547,6 +547,12 @@ function _run(::Val{:FitModel}, dt::DataTable, roles::RoleSpec; personality::Sym
     0 < level < 1 || throw(ArgumentError("level must lie strictly between 0 and 1, got $level."))
     length(roles.freq) <= 1 || throw(ArgumentError("Fit Model takes at most one Freq column."))
     opts = Dict{Symbol,Any}(Symbol(k) => v for (k, v) in options)
+    if haskey(opts, :random_effect)
+        personality === :standard_least_squares || throw(ArgumentError("Random Effects require Standard Least Squares with REML."))
+        return _random_intercept_report(dt, roles, effs, parsed, opts, level)
+    end
+    (get(opts, :no_intercept, false) || haskey(opts, :unbounded) || haskey(opts, :method)) &&
+        throw(ArgumentError("These model options require a random intercept."))
     freq = isempty(roles.freq) ? nothing : roles.freq[1]
     lvl = Float64(level)
     personality in (:standard_least_squares, :manova) || length(roles.y) == 1 ||

@@ -305,6 +305,7 @@ pub fn property_menu_entry(id: &str) -> (&'static str, Action) {
         "value_order" => (t("Value Order", "值顺序"), Action::Dialog("property_value_order")),
         "value_colors" => (t("Value Colors", "值颜色"), Action::Dialog("property_value_colors")),
         "notes" => (t("Notes", "注释"), Action::Dialog("property_notes")),
+        "forced_values" => (t("Forced Values", "强制值"), Action::Dialog("property_forced_values")),
         _ => (t("Column Info", "列信息"), Action::Dialog("info")),
     }
 }
@@ -387,7 +388,7 @@ pub fn header_menu(
         property(item("Value Order", "值顺序"), "property_value_order"),
         property(item("Value Colors", "值颜色"), "property_value_colors"),
         item("Color Gradient", "颜色渐变"),
-        item("Forced Values", "强制值"),
+        property(item("Forced Values", "强制值"), "property_forced_values"),
         Sep,
         item("Axis", "轴"),
         property(item("Units", "单位"), "property_units"),
@@ -501,6 +502,11 @@ pub struct Dialog {
     units: String,
     notes: String,
     limits: [String; 3],
+    show_spec_lines: bool,
+    process_importance: String,
+    forced_values: String,
+    name_locked: bool,
+    thousands_separator: bool,
     format: String,
     placement: String,
     after: String,
@@ -526,7 +532,8 @@ pub struct Dialog {
     response: [String; 4],
 }
 
-const PANELS: usize = 9;
+const PANELS: usize = 10;
+const PROPERTY_ORDER: [usize; PANELS] = [6, 7, 1, 8, 2, 3, 4, 5, 0, 9];
 const DESIGN_ROLES: [(&str, &str); 11] = [
     ("Continuous", "连续"), ("Discrete Numeric", "离散数值"), ("Categorical", "分类"),
     ("Blocking", "区组"), ("Covariate", "协变量"), ("Mixture", "混料"), ("Constant", "常数"),
@@ -546,7 +553,8 @@ fn panel_title(i: usize) -> &'static str {
         5 => t("Value Colors", "值颜色"),
         6 => t("Coding", "编码"),
         7 => t("Design Role", "设计角色"),
-        _ => t("Response Limits", "响应限"),
+        8 => t("Response Limits", "响应限"),
+        _ => t("Forced Values", "强制值"),
     }
 }
 
@@ -573,6 +581,15 @@ fn number_text(v: &Value) -> String {
     v.as_f64().map(|x| x.to_string()).unwrap_or_default()
 }
 
+fn forced_text(attributes: &Value) -> String {
+    attributes["forced_values"].as_array().into_iter().flatten().map(Value::to_string).collect::<Vec<_>>().join("\n")
+}
+
+fn optional_number(text: &str, message: &'static str) -> Result<Option<f64>, String> {
+    if matches!(text.trim(), "" | ".") { return Ok(None); }
+    text.trim().parse::<f64>().ok().filter(|value| value.is_finite()).map(Some).ok_or_else(|| message.to_owned())
+}
+
 impl Dialog {
     pub fn new(kind: &'static str, snapshot: &Snapshot, names: Vec<String>) -> Self {
         let requested_property = match kind {
@@ -585,6 +602,7 @@ impl Dialog {
             "property_coding" => Some(6),
             "property_design_role" => Some(7),
             "property_response_limits" => Some(8),
+            "property_forced_values" => Some(9),
             _ => None,
         };
         let kind = if requested_property.is_some() { "info" } else { kind };
@@ -602,6 +620,11 @@ impl Dialog {
             units: String::new(),
             notes: String::new(),
             limits: Default::default(),
+            show_spec_lines: false,
+            process_importance: String::new(),
+            forced_values: String::new(),
+            name_locked: false,
+            thousands_separator: false,
             format: String::new(),
             placement: "last".into(),
             after: snapshot
@@ -639,6 +662,11 @@ impl Dialog {
         self.units = c["units"].as_str().unwrap_or("").into();
         self.notes = c["notes"].as_str().unwrap_or("").into();
         self.format = c["attributes"]["format"].as_str().unwrap_or("").into();
+        self.name_locked = c["attributes"]["name_locked"] == true;
+        self.thousands_separator = c["attributes"]["thousands_separator"] == true;
+        self.show_spec_lines = c["attributes"]["show_spec_lines"] == true;
+        self.process_importance = number_text(&c["attributes"]["process_importance"]);
+        self.forced_values = forced_text(&c["attributes"]);
         for (i, k) in ["lsl", "usl", "target"].iter().enumerate() {
             self.limits[i] = if c[*k].is_null() {
                 String::new()
@@ -685,6 +713,7 @@ impl Dialog {
             !c["coding"].is_null(),
             !self.design_role.is_empty(),
             !limits.is_null(),
+            !self.forced_values.is_empty(),
         ];
         if self.kind == "recode" {
             let levels = c["levels"].as_array().cloned().unwrap_or_default();
@@ -769,18 +798,31 @@ impl Dialog {
                         changes[key] = native!(value);
                     }
                 }
-                for (i, k) in ["lsl", "usl", "target"].iter().enumerate() {
-                    let value = if matches!(self.limits[i].trim(), "" | ".") {
-                        Value::Null
-                    } else {
-                        native!(self.limits[i].trim().parse::<f64>().map_err(|_| {
-                            t("Enter numeric specification limits.", "请输入数值规格限。")
-                                .to_owned()
-                        })?)
-                    };
-                    if value != source[*k] {
-                        changes[*k] = value;
+                let attributes = &source["attributes"];
+                for (key, flag) in [("name_locked", self.name_locked), ("thousands_separator", self.thousands_separator),
+                    ("show_spec_lines", self.show_spec_lines)] {
+                    if flag != (attributes[key] == true) { changes[key] = native!(flag); }
+                }
+                for (index, key) in ["lsl", "usl", "target"].into_iter().enumerate() {
+                    let value = optional_number(&self.limits[index], t("Enter numeric specification limits.", "请输入数值规格限。"))?;
+                    if value != source[key].as_f64() { changes[key] = native!(value); }
+                }
+                let importance = optional_number(&self.process_importance, t("Enter numeric process importance.", "请输入数值型过程重要性。"))?;
+                if importance != attributes["process_importance"].as_f64() {
+                    changes["process_importance"] = native!(importance);
+                }
+                if self.forced_values != forced_text(attributes) {
+                    let mut values = Vec::new();
+                    for line in self.forced_values.lines().filter(|line| !line.is_empty()) {
+                        if self.data_type == "Numeric" {
+                            let value = line.trim().parse::<f64>().ok().filter(|value| value.is_finite())
+                                .ok_or_else(|| t("Enter one finite number per line.", "每行请输入一个有限数值。").to_owned())?;
+                            values.push(native!(value));
+                        } else {
+                            values.push(native!(line));
+                        }
                     }
+                    changes["forced_values"] = Value::Array(values);
                 }
                 // Whole-property edits: sent only when they differ from the column.
                 let on = self.property_panels;
@@ -900,13 +942,50 @@ impl Dialog {
             "bins" => t("Binning Formula", "分箱公式"),
             _ => t("Text Match", "文本匹配"),
         };
-        egui::Window::new(title)
+        let info = self.kind == "info";
+        let window_title = if info && self.names.len() == 1 { self.names[0].as_str() } else { title };
+        egui::Window::new(window_title.to_owned())
             .id(egui::Id::new("column_menu_dialog"))
             .open(&mut open)
-            .default_width(560.0)
+            .default_width(if info { 635.0 } else { 560.0 })
             .show(ctx, |ui| {
                 let stale = self.generation != snapshot.table_generation;
-                ui.add_enabled_ui(self.ready && !busy && !self.pending && !stale, |ui| {
+                let enabled = self.ready && !busy && !self.pending && !stale;
+                if info {
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width((ui.available_width() - 90.0).max(475.0));
+                            ui.label(format!("'{}' {} '{}'", self.names.join(", "), t("in table", "所在数据表"), snapshot.title));
+                            ui.add_space(12.0);
+                            egui::ScrollArea::vertical().id_salt("column_info_body")
+                                .max_height((ctx.content_rect().height() - 155.0).max(220.0))
+                                .auto_shrink([false, true]).show(ui, |ui| {
+                                    if self.ready { ui.add_enabled_ui(enabled, |ui| self.attributes_ui(ui)); }
+                                    if let Some(column) = self.source.get(self.index)
+                                        && let Some(formula) = column["formula"].as_str().filter(|text| !text.is_empty()) {
+                                        ui.label(formula);
+                                    }
+                                });
+                        });
+                        ui.vertical(|ui| {
+                            ui.set_width(76.0);
+                            let ok = egui::Button::new(egui::RichText::new(t("OK", "确定")).color(egui::Color32::WHITE))
+                                .fill(egui::Color32::from_rgb(28, 117, 215)).min_size(egui::vec2(74.0, 24.0));
+                            let accept = ui.add_enabled(enabled, ok).clicked();
+                            if ui.add_sized([74.0, 24.0], egui::Button::new(t("Cancel", "取消"))).clicked() { self.close = true; }
+                            let apply = ui.add_enabled(enabled, egui::Button::new(t("Apply", "应用")).min_size(egui::vec2(74.0, 24.0))).clicked();
+                            if accept || apply { request = self.apply(accept); }
+                            ui.menu_button("?", |ui| {
+                                ui.set_width(210.0);
+                                ui.label(t("Choose a property to edit. Apply saves without closing; Cancel discards unapplied changes.",
+                                    "选择属性进行编辑。应用后保留窗口；取消仅放弃尚未应用的修改。"));
+                            });
+                        });
+                    });
+                    self.dialog_status(ui, stale);
+                    return;
+                }
+                ui.add_enabled_ui(enabled, |ui| {
                     if matches!(self.kind, "goto" | "manager") {
                         let old = self.index;
                         egui::ComboBox::from_id_salt("column_dialog_pick")
@@ -926,7 +1005,7 @@ impl Dialog {
                     } else {
                         ui.label(self.names.join(", "));
                     }
-                    if matches!(self.kind, "info" | "manager" | "attributes") {
+                    if matches!(self.kind, "manager" | "attributes") {
                         if self.kind == "attributes" {
                             ui.label(t(
                                 "Apply these attributes to every selected column.",
@@ -1032,11 +1111,10 @@ impl Dialog {
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    let enabled = self.ready && !busy && !self.pending && !stale;
                     for (label, close_after) in
                         [(t("OK", "确定"), true), (t("Apply", "应用"), false)]
                     {
-                        if !close_after && !matches!(self.kind, "info" | "manager" | "attributes") {
+                        if !close_after && !matches!(self.kind, "manager" | "attributes") {
                             continue;
                         }
                         if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
@@ -1044,15 +1122,7 @@ impl Dialog {
                                 focus = Some(self.name.clone());
                                 self.close = true;
                             } else {
-                                match self.request() {
-                                    Ok(r) => {
-                                        self.close_after_apply = close_after;
-                                        request = Some(r);
-                                        self.pending = true;
-                                        self.error.clear();
-                                    }
-                                    Err(e) => self.error = e,
-                                }
+                                request = self.apply(close_after);
                             }
                         }
                     }
@@ -1060,23 +1130,28 @@ impl Dialog {
                         self.close = true;
                     }
                 });
-                if self.pending {
-                    ui.label(t("Working…", "正在处理…"));
-                }
-                if stale {
-                    ui.colored_label(
-                        egui::Color32::DARK_RED,
-                        t(
-                            "Reopen this dialog for the current table.",
-                            "数据表已更换，请重新打开此窗口。",
-                        ),
-                    );
-                }
-                if !self.error.is_empty() {
-                    ui.colored_label(egui::Color32::DARK_RED, &self.error);
-                }
+                self.dialog_status(ui, stale);
             });
         (request, focus, open && !self.close)
+    }
+    fn dialog_status(&self, ui: &mut egui::Ui, stale: bool) {
+        if self.pending { ui.label(t("Working…", "正在处理…")); }
+        if stale {
+            ui.colored_label(egui::Color32::DARK_RED,
+                t("Reopen this dialog for the current table.", "数据表已更换，请重新打开此窗口。"));
+        }
+        if !self.error.is_empty() { ui.colored_label(egui::Color32::DARK_RED, &self.error); }
+    }
+    fn apply(&mut self, close_after: bool) -> Option<Value> {
+        match self.request() {
+            Ok(request) => {
+                self.close_after_apply = close_after;
+                self.pending = true;
+                self.error.clear();
+                Some(request)
+            }
+            Err(error) => { self.error = error; None }
+        }
     }
     fn type_picker(&mut self, ui: &mut egui::Ui) {
         egui::ComboBox::from_id_salt("column_data_type")
@@ -1116,17 +1191,20 @@ impl Dialog {
             .num_columns(2)
             .show(ui, |ui| {
                 if matches!(self.kind, "info" | "manager") {
-                    ui.label(t("Column name", "列名"));
+                    ui.label(t("Column Name", "列名"));
                     ui.add_enabled(
-                        single,
+                        single && !self.name_locked,
                         egui::TextEdit::singleline(&mut self.name).desired_width(280.0),
                     );
                     ui.end_row();
+                    ui.label("");
+                    ui.checkbox(&mut self.name_locked, t("Lock", "锁定")).on_hover_text(t("Lock column name", "锁定列名"));
+                    ui.end_row();
                 }
-                ui.label(t("Data type", "数据类型"));
+                ui.label(t("Data Type", "数据类型"));
                 self.type_picker(ui);
                 ui.end_row();
-                ui.label(t("Modeling type", "建模类型"));
+                ui.label(t("Modeling Type", "建模类型"));
                 egui::ComboBox::from_id_salt("column_modeling")
                     .selected_text(match self.modeling.as_str() {
                         "Continuous" => t("Continuous", "连续型"),
@@ -1151,24 +1229,28 @@ impl Dialog {
                 ui.end_row();
                 if self.data_type == "Numeric" {
                     ui.label(t("Format", "格式"));
-                    egui::ComboBox::from_id_salt("column_format")
-                        .selected_text(if self.format.is_empty() {
-                            t("Best", "最佳")
-                        } else {
-                            &self.format
-                        })
-                        .show_ui(ui, |ui| {
-                            for f in ["", "Fixed Dec 0", "Fixed Dec 2", "Fixed Dec 4"] {
-                                ui.selectable_value(
-                                    &mut self.format,
-                                    f.into(),
-                                    if f.is_empty() { t("Best", "最佳") } else { f },
-                                );
+                    ui.horizontal(|ui| {
+                        let best = self.format.is_empty() || self.format == "Best" || self.format.starts_with("Best ");
+                        let label = if best { t("Best", "最佳") } else { self.format.as_str() };
+                        egui::ComboBox::from_id_salt("column_format").selected_text(label.to_owned()).show_ui(ui, |ui| {
+                            if ui.selectable_label(best, t("Best", "最佳")).clicked() && !best { self.format.clear(); }
+                            for format in ["Fixed Dec 0", "Fixed Dec 2", "Fixed Dec 4"] {
+                                ui.selectable_value(&mut self.format, format.into(), format);
                             }
                         });
+                        if best {
+                            let mut width = self.format.strip_prefix("Best ").and_then(|text| text.parse::<usize>().ok()).unwrap_or(12);
+                            ui.label(t("Width", "宽度"));
+                            if ui.add(egui::DragValue::new(&mut width).range(3..=32)).changed() { self.format = format!("Best {width}"); }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("");
+                    ui.checkbox(&mut self.thousands_separator, t("Use thousands separator (,)", "使用千位分隔符 (,)"));
                     ui.end_row();
                 }
             });
+        ui.add_space(9.0);
         let numeric = self.data_type == "Numeric";
         ui.menu_button(t("Column Properties", "列属性"), |ui| {
             for i in 0..PANELS {
@@ -1177,38 +1259,62 @@ impl Dialog {
                     .clicked()
                 {
                     self.property_panels[i] = true;
+                    self.requested_property = Some(i);
+                    if i == 7 && self.design_role.is_empty() { self.design_role = "Continuous".into(); }
                     ui.close();
                 }
             }
         });
-        for i in 0..PANELS {
-            if !self.property_panels[i] {
-                continue;
-            }
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.strong(panel_title(i));
-                    if ui.small_button(t("Remove", "移除")).clicked() {
-                        self.property_panels[i] = false;
-                        match i {
+        if self.requested_property.is_none_or(|index| !self.property_panels[index]) {
+            self.requested_property = PROPERTY_ORDER.into_iter().find(|&index| self.property_panels[index]);
+        }
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(145.0);
+                egui::Frame::group(ui.style()).fill(ui.visuals().extreme_bg_color).inner_margin(2).show(ui, |ui| {
+                    ui.set_width(139.0);
+                    ui.set_min_height(150.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for index in PROPERTY_ORDER {
+                        if self.property_panels[index] {
+                            let selected = self.requested_property == Some(index);
+                            if ui.add_sized([139.0, 23.0], egui::Button::selectable(selected, panel_title(index)).truncate()).clicked() {
+                                self.requested_property = Some(index);
+                            }
+                        }
+                    }
+                });
+                if ui.add_enabled(self.requested_property.is_some(), egui::Button::new(t("Remove", "移除"))).clicked()
+                    && let Some(index) = self.requested_property.take() {
+                        self.property_panels[index] = false;
+                        match index {
                             0 => self.notes.clear(),
                             1 => self.units.clear(),
-                            2 => self.limits = Default::default(),
+                            2 => {
+                                self.limits = Default::default();
+                                self.show_spec_lines = false;
+                                self.process_importance.clear();
+                            }
                             3 => self.level_rows.iter_mut().for_each(|r| r.1.clear()),
                             5 => self.level_rows.iter_mut().for_each(|r| r.2.clear()),
                             6 => self.coding = Default::default(),
                             7 => self.design_role.clear(),
                             8 => self.response = Default::default(),
+                            9 => self.forced_values.clear(),
                             _ => {}
                         }
-                    }
-                });
-                match i {
+                }
+            });
+            let Some(index) = self.requested_property else { return; };
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width().max(290.0));
+                ui.strong(panel_title(index));
+                match index {
                     0 => {
                         ui.add(
                             egui::TextEdit::multiline(&mut self.notes)
-                                .desired_rows(2)
-                                .desired_width(360.0),
+                                .desired_rows(5)
+                                .desired_width(f32::INFINITY),
                         );
                     }
                     1 => {
@@ -1303,10 +1409,19 @@ impl Dialog {
                             });
                         });
                     }
+                    9 => {
+                        ui.label(t("One value per line. Editing this property does not change data rows.",
+                            "每行一个值。编辑此属性不会改动表中的观测值。"));
+                        egui::ScrollArea::vertical().id_salt("forced_values_editor").max_height(195.0).show(ui, |ui| {
+                            ui.add(egui::TextEdit::multiline(&mut self.forced_values).desired_width(f32::INFINITY).desired_rows(8));
+                        });
+                    }
                     _ => {
                         ui.add_enabled_ui(self.data_type == "Numeric", |ui| {
-                            ui.weak(t("Specification limits define acceptable values, not statistical control limits. Leave blank or enter . for no limit.",
-                                "规格限定义产品合格范围，不是统计控制限。留空或输入 . 表示不设置。"));
+                            ui.add_space(10.0);
+                            ui.label(t("Spec Limits define acceptable values for Process Capability, Distribution, and Process Screening. They are not statistical control limits. Leave blank or enter . for no limit.",
+                                "规格限定义可接受的数值范围，用于过程能力、分布和过程筛选等分析，不是统计控制限。留空或输入 . 表示不设置。"));
+                            ui.add_space(8.0);
                             egui::Grid::new("column_spec_limits").show(ui, |ui| {
                                 for (i, label) in [
                                     (0, t("Lower Spec Limit", "规格下限")),
@@ -1314,20 +1429,20 @@ impl Dialog {
                                     (1, t("Upper Spec Limit", "规格上限")),
                                 ] {
                                     ui.label(label);
-                                    ui.add(egui::TextEdit::singleline(&mut self.limits[i]).hint_text("."));
+                                    ui.add(egui::TextEdit::singleline(&mut self.limits[i]).desired_width(115.0).horizontal_align(egui::Align::RIGHT).hint_text("."));
                                     ui.end_row();
                                 }
                             });
-                            if let Some(values) = self.source[self.index]["attributes"]["forced_values"].as_array() {
-                                ui.collapsing(t("Forced Values (imported)", "强制值（导入）"), |ui| {
-                                    ui.label(values.iter().map(Value::to_string).collect::<Vec<_>>().join(", "));
-                                });
-                            }
+                            ui.checkbox(&mut self.show_spec_lines, t("Show as Graph Reference Lines", "显示为图形参考线"));
+                            ui.horizontal(|ui| {
+                                ui.label(t("Process Importance", "过程重要性"));
+                                ui.add(egui::TextEdit::singleline(&mut self.process_importance).desired_width(115.0).horizontal_align(egui::Align::RIGHT).hint_text("."));
+                            });
                         });
                     }
                 }
             });
-        }
+        });
     }
 }
 
@@ -1357,6 +1472,26 @@ mod property_tests {
         assert!(d.property_panels[3] && d.property_panels[4] && d.property_panels[7]);
         assert_eq!(d.order, vec!["1".to_owned(), "0".to_owned()]);
         assert_eq!(d.request().unwrap()["changes"], native!({}));
+    }
+
+    #[test]
+    fn badge_actions_select_each_property_without_overwriting_the_others() {
+        let column = native!({"name":"Block","data_type":"Numeric","modeling":"Continuous","lsl":70.0,
+            "notes":"lower bound","attributes":{"format":"Best 10","forced_values":[64.15,80.0]}});
+        for (key, index) in [("spec_limits", 2), ("notes", 0), ("forced_values", 9)] {
+            let (_, Action::Dialog(kind)) = property_menu_entry(key) else { panic!("missing editor: {key}"); };
+            let editor = dialog(kind, column.clone());
+            assert_eq!(editor.requested_property, Some(index));
+            assert_eq!(editor.request().unwrap()["changes"], native!({}));
+        }
+        let mut editor = dialog("property_forced_values", column);
+        assert_eq!(editor.forced_values, "64.15\n80");
+        editor.forced_values = "64.15\ninvalid".into();
+        assert!(editor.request().is_err());
+        editor.forced_values = "64.15\n79".into();
+        assert_eq!(editor.request().unwrap()["changes"], native!({"forced_values":[64.15,79.0]}));
+        editor.limits[0] = ".".into();
+        assert!(editor.request().unwrap()["changes"]["lsl"].is_null());
     }
 
     #[test]

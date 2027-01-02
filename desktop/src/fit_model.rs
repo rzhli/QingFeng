@@ -8,11 +8,13 @@ struct FitColumn {
     continuous: bool,
     numeric: bool,
     formula: bool,
+    mixture: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FitRole {
     Y,
+    Random,
     Freq,
     Censor,
     By,
@@ -27,6 +29,9 @@ pub struct FitModel {
     pub censor: Vec<String>,
     pub by: Vec<String>,
     pub effects: Vec<Vec<String>>,
+    random: Vec<String>,
+    no_intercept: bool,
+    unbounded: bool,
     pub pending: bool,
     pub error: String,
     columns: Vec<FitColumn>,
@@ -76,6 +81,7 @@ impl FitModel {
     fn create(snapshot: &Snapshot, personality: &str, preset: Option<String>) -> Self {
         Self { generation: snapshot.table_generation, personality: personality.into(), preset_personality: preset,
             y: vec![], freq: vec![], censor: vec![], by: vec![], effects: vec![],
+            random: vec![], no_intercept: false, unbounded: true,
             pending: true, error: String::new(), columns: vec![], selected: HashSet::new(),
             selected_effects: HashSet::new(), column_anchor: None, effect_anchor: None,
             role_selection: None, search: String::new(), case_sensitive: false, center: true, alpha: 0.05, degree: 2,
@@ -101,6 +107,9 @@ impl FitModel {
         self.y = names(&setup["y"]); self.freq = names(&setup["freq"]);
         self.censor = setup["censor"].as_str().filter(|s| !s.is_empty()).map(|s| vec![s.to_owned()]).unwrap_or_default();
         self.by = names(&setup["by"]);
+        self.random = setup["random_effect"].as_str().map(str::to_owned).into_iter().collect();
+        self.no_intercept = setup["no_intercept"].as_bool().unwrap_or(false);
+        self.unbounded = setup["unbounded"].as_bool().unwrap_or(true);
         self.effects = setup["effects"].as_array().into_iter().flatten().map(names).collect();
         self.restored_effects = self.effects.clone();
         self.attributes = setup["effect_attributes"].as_array().cloned().unwrap_or_default();
@@ -139,7 +148,7 @@ impl FitModel {
             let continuous = c["continuous"] == true;
             Some(FitColumn { name: c["name"].as_str()?.to_owned(),
                 continuous, numeric: c["numeric"].as_bool().unwrap_or(continuous),
-                formula: c["formula"] == true })
+                formula: c["formula"] == true, mixture: c["mixture"] == true })
         }).collect();
         self.restore(&data["saved_setup"]);
         self.recall = data["recall_setup"].clone(); self.pending = false; self.loaded = true;
@@ -161,6 +170,7 @@ impl FitModel {
         self.personality = next.into();
         self.preset_personality = None;
         if next != "standard_least_squares" {
+            self.random.clear();
             self.y.truncate(1);
         } else {
             self.freq.clear();
@@ -224,6 +234,11 @@ impl FitModel {
             "y":self.y,"by":self.by,"effects":self.effects,"center_polynomials":self.center,"level":1.0-self.alpha,
             "effect_attributes":attributes,"press":self.press,"confidence_intervals":self.intervals,"emphasis":self.emphasis,"report_options":self.report_options,"save_setup":false,
             "language":if crate::i18n::current_locale() == crate::i18n::Locale::English {"en"} else {"zh-CN"}});
+        if let Some(group) = self.random.first().filter(|_| self.personality == "standard_least_squares") {
+            req["random_effect"] = native!(group.clone());
+            req["no_intercept"] = native!(self.no_intercept);
+            req["unbounded"] = native!(self.unbounded);
+        }
         if self.personality != "standard_least_squares" {
             req["freq"] = native!(self.freq.clone());
             req["likelihood_ratio_tests"] = native!(self.likelihood_ratio_tests);
@@ -258,6 +273,7 @@ impl FitModel {
         if let Some((role, i)) = self.role_selection.take() {
             let values = match role {
                 FitRole::Y => &mut self.y,
+                FitRole::Random => &mut self.random,
                 FitRole::Freq => &mut self.freq,
                 FitRole::Censor => &mut self.censor,
                 FitRole::By => &mut self.by,
@@ -305,6 +321,7 @@ impl FitModel {
             if ui.add_enabled(!selected.is_empty(), egui::Button::new(title).min_size(egui::vec2(64.0, 24.0))).clicked() {
                 let values = match role {
                     FitRole::Y => &mut self.y,
+                    FitRole::Random => &mut self.random,
                     FitRole::Freq => &mut self.freq,
                     FitRole::Censor => &mut self.censor,
                     FitRole::By => &mut self.by,
@@ -315,12 +332,14 @@ impl FitModel {
                 } else {
                     for n in selected { if !values.contains(n) { values.push(n.clone()); } }
                 }
+                self.selected.clear();
             }
             Self::role_frame(ui).show(ui, |ui| {
                 ui.vertical(|ui| {
                 ui.set_min_size(egui::vec2(172.0, if role == FitRole::Y {52.0} else {19.0}));
                 let values = match role {
                     FitRole::Y => &self.y,
+                    FitRole::Random => &self.random,
                     FitRole::Freq => &self.freq,
                     FitRole::Censor => &self.censor,
                     FitRole::By => &self.by,
@@ -456,7 +475,7 @@ impl FitModel {
             "manova" => {
                 ui.weak(t("Assign 2+ continuous Y columns.", "请指定 2 个及以上连续型 Y 列。"));
             }
-            "standard_least_squares" => {
+            "standard_least_squares" if self.random.is_empty() => {
                 ui.label(t("Emphasis", "重点"));
                 let em_label = |id: &str| match id {
                     "effect_screening" => t("Effect Screening", "效应筛选"),
@@ -571,7 +590,9 @@ impl FitModel {
             ui.add_enabled_ui(enabled, |ui| {
                 ui.horizontal(|ui| {
                     Self::triangle_menu(ui, "model_specification", |ui| {
-                        ui.checkbox(&mut self.center, t("Center Polynomials", "中心多项式"));
+                        if self.random.is_empty() {
+                            ui.checkbox(&mut self.center, t("Center Polynomials", "中心多项式"));
+                        }
                         ui.menu_button(t("Set Alpha Level", "设置 Alpha 水平"), |ui| {
                             ui.add(egui::DragValue::new(&mut self.alpha).range(0.0001..=0.99).speed(0.01));
                         });
@@ -652,6 +673,9 @@ impl FitModel {
                                     };
                                     let single_y = !matches!(self.personality.as_str(), "standard_least_squares" | "manova");
                                     self.role(ui, FitRole::Y, "Y", &ys, single_y);
+                                    if self.personality == "standard_least_squares" {
+                                        self.role(ui, FitRole::Random, t("Random Effects", "随机效应"), &selected, true);
+                                    }
                                     Self::disabled_role(ui, "Weight", "权重");
                                     if matches!(self.personality.as_str(), "standard_least_squares" | "manova" | "stepwise") {
                                         Self::disabled_role(ui, "Freq", "频数");
@@ -664,11 +688,18 @@ impl FitModel {
                                     } else {
                                         Self::disabled_role(ui, "Validation", "验证");
                                     }
-                                    self.role(ui, FitRole::By, t("By", "依据"), &selected, false);
+                                    if self.random.is_empty() || !self.by.is_empty() {
+                                        self.role(ui, FitRole::By, t("By", "依据"), &selected, false);
+                                    }
                                 });
                             });
                             ui.vertical(|ui| {
                                 ui.set_width(200.0); self.personality_ui(ui);
+                                if !self.random.is_empty() {
+                                    ui.strong(t("Method: REML", "方法：REML"));
+                                    ui.checkbox(&mut self.unbounded, t("Unbounded Variance Components", "无界方差分量"));
+                                    ui.weak(t("One random intercept, equal group sizes and constant numeric factors per group.", "单随机截距，组内样本数相等，各数值因子在组内恒定。"));
+                                }
                                 ui.add_space(8.0);
                                 ui.horizontal(|ui| {
                                     let _ = ui.button(t("Help", "帮助")).on_hover_text(t("Assign Y responses, construct model effects (Add / Cross / Macros), choose a Personality, and click Run.", "指定 Y 响应列，构造模型效应（添加/交叉/宏），选择特质后点击“运行”。"));
@@ -687,7 +718,7 @@ impl FitModel {
                                 ui.vertical(|ui| {
                                     ui.set_width(105.0);
                                     let chosen = self.chosen();
-                                    let eligible = !chosen.is_empty() && chosen.iter().all(|n|!self.y.contains(n) && !self.by.contains(n));
+                                    let eligible = !chosen.is_empty() && chosen.iter().all(|n|!self.y.contains(n) && !self.by.contains(n) && !self.random.contains(n));
                                     let btn = |label|egui::Button::new(label).min_size(egui::vec2(100.0,24.0));
                                     if ui.add_enabled(eligible,btn(t("Add","添加"))).clicked() {self.add_effects(chosen.iter().map(|c|vec![c.clone()]).collect());}
                                     if ui.add_enabled(eligible && (chosen.len()>=2 || !self.selected_effects.is_empty()),btn(t("Cross","交叉"))).clicked() {self.cross();}
@@ -699,6 +730,18 @@ impl FitModel {
                                         }
                                         ui.add_enabled(false,egui::Button::new(t("Response Surface","响应曲面"))).on_disabled_hover_text(t("Response surface attributes and curvature reports are not yet supported.","响应曲面特性及曲率报告尚未实现。"));
                                         ui.add_enabled(false,egui::Button::new(t("Mixture Response Surface","混料响应曲面")));
+                                        if ui.add_enabled(!self.random.is_empty(), egui::Button::new(t("Mixture × Process", "混料 × 工艺"))).clicked() {
+                                            let components: Vec<_> = chosen.iter().map(|name| self.columns.iter().any(|col| col.name == *name && col.mixture)).collect();
+                                            if components.iter().filter(|&&mix| mix).count() < 2 || chosen.iter().any(|name| !self.continuous(name)) {
+                                                self.error = t("Select two or more mixture components and optional continuous process factors.", "请选择至少两个混料组分，可同时选择连续工艺因子。").into();
+                                            } else {
+                                                let terms = crate::custom_design::mixture_process_terms(&components).into_iter()
+                                                    .map(|indices| indices.into_iter().map(|index| chosen[index].clone()).collect()).collect();
+                                                self.add_effects(terms);
+                                                if self.error.is_empty() { self.no_intercept = true; }
+                                            }
+                                            ui.close();
+                                        }
                                         if ui.button(t("Polynomial to Degree","多项式次数")).clicked() {self.macro_effects("polynomial");ui.close();}
                                     });});
                                     ui.horizontal(|ui| {ui.label(t("Degree","次数"));ui.add(egui::DragValue::new(&mut self.degree).range(1..=6));});
@@ -706,8 +749,7 @@ impl FitModel {
                                         ui.label(t("Attributes","特性"));
                                         Self::triangle_menu(ui, "effect_attributes", |ui| {
                                             for (en,zh) in [
-                                                ("Random Effect","随机效应"),("Response Surface Effect","响应曲面效应"),
-                                                ("LogVariance Effect","对数方差效应"),("Mixture Effect","混料效应"),
+                                                ("Response Surface Effect","响应曲面效应"),("LogVariance Effect","对数方差效应"),
                                                 ("Excluded Effect","排除效应"),("Knotted Spline Effect","纽结样条效应"),
                                             ] {
                                                 ui.add_enabled(false,egui::Button::new(t(en,zh)))
@@ -724,8 +766,8 @@ impl FitModel {
                                             ui.label(t("Create the transformed column with Formula, then assign it here.","先通过“公式”创建变换列，再在此分配。"));
                                         });
                                     });
-                                    ui.add_enabled(false,egui::Checkbox::new(&mut false,t("No Intercept","无截距")))
-                                        .on_disabled_hover_text(t("This launch window currently fits an intercept.","此启动窗口目前拟合截距项。"));
+                                    ui.add_enabled(!self.random.is_empty(),egui::Checkbox::new(&mut self.no_intercept,t("No Intercept","无截距")))
+                                        .on_disabled_hover_text(t("Assign a random effect to use REML.","请指定随机效应以使用 REML。"));
                                 });
                                 egui::Frame::group(ui.style()).fill(ui.visuals().extreme_bg_color).show(ui, |ui| {
                                     ui.vertical(|ui| {

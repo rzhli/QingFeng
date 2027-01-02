@@ -116,6 +116,10 @@ function _gb_group_node(sub::DataTable, roles::RoleSpec, opts::Dict{Symbol,Any})
         data["extra_y"] = [Float64[(v isa Real && isfinite(v)) ? Float64(v) : NaN for v in column(sub, y).data]
                            for y in ys[2:end]]
     end
+    if elem === :points && length(xs) == length(ys) == 1 && data["y_numeric"] &&
+       isempty(roles.by) && isnothing(overlay) && isnothing(size_col)
+        data["row_layout"] = objectid(sub.row_states.marker)
+    end
     spec = PlotSpec(:graph_builder;
         data = data,
         options = Dict{String,Any}(
@@ -145,7 +149,8 @@ function _run(::Val{:GraphBuilder}, dt::DataTable, roles::RoleSpec;
         kids = _gb_group_node(sub, roles, opts)
         isempty(suffix) ? append!(children, kids) : push!(children, OutlineNode("Graph Builder " * suffix, kids))
     end
-    parts = roles_script(roles)
+    parts = [_script_slot(label, names) for (label, names) in ((:Y, roles.y), (:X, roles.x), (:Group, roles.group),
+             (:Weight, roles.weight), (:By, roles.by)) if !isempty(names)]
     haskey(opts, :element) && push!(parts, "Element( \"$(opts[:element])\" )")
     return AnalysisReport(:GraphBuilder,
                           Dict(:Y => roles.y, :X => roles.x, :Group => roles.group, :By => roles.by, :options => opts),

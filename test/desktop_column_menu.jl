@@ -1,5 +1,46 @@
 using Test, QingFeng, QFCore, QFData, QFScript, QFStats
 
+@testset "Column badge properties and graph reference lines" begin
+    table = DataTable("Measurements"; columns = [Column("Mass", [6.1, 7.2, 8.5, 7.9])],
+        metadata = Dict("desktop_columns" => Dict("Mass" => Dict("format" => "Best 10"))))
+    QingFeng.SESSION[] = Session(table, "Measurements", String[])
+    generation = QingFeng.desktop_dispatch(Dict("op" => "refresh"))["snapshot"]["table_generation"]
+    edit(changes) = QingFeng.desktop_dispatch(Dict{String,Any}("op" => "column_menu", "action" => "attributes",
+        "columns" => ["Mass"], "table_generation" => generation, "changes" => changes))
+    applied = edit(Dict{String,Any}("lsl" => 6.5, "notes" => "weight", "forced_values" => [6.1, 7.2],
+        "show_spec_lines" => true, "process_importance" => 2.5, "thousands_separator" => true))
+    @test applied["ok"]
+    @test applied["snapshot"]["column_options"]["properties"]["Mass"] == ["spec_limits", "notes", "forced_values"]
+    @test only(applied["data"]["columns"])["attributes"]["process_importance"] == 2.5
+    @test !edit(Dict("forced_values" => ["not numeric"]))["ok"]
+    @test !edit(Dict("process_importance" => -1))["ok"]
+    @test table.metadata["desktop_columns"]["Mass"]["forced_values"] == [6.1, 7.2]
+    @test table[:Mass] == [6.1, 7.2, 8.5, 7.9]
+    request = Dict{String,Any}("op" => "control_chart_preview", "platform" => "ControlChart",
+        "roles" => Dict("y" => ["Mass"]), "table_generation" => generation)
+    preview = QingFeng.desktop_dispatch(request)
+    @test preview["data"]["panels"][1]["options"]["lsl"] == 6.5
+    @test !haskey(preview["data"]["panels"][2]["options"], "lsl")
+    hidden = QingFeng.desktop_dispatch(merge(request, Dict("options" => Dict("show_spec_limits" => false))))
+    @test !haskey(hidden["data"]["panels"][1]["options"], "lsl")
+    @test table.metadata["desktop_columns"]["Mass"]["show_spec_lines"]
+    removed = edit(Dict{String,Any}("lsl" => nothing, "forced_values" => Float64[]))
+    @test removed["snapshot"]["column_options"]["properties"]["Mass"] == ["notes"]
+    attributes = only(removed["data"]["columns"])["attributes"]
+    @test !haskey(attributes, "show_spec_lines") && !haskey(attributes, "process_importance")
+    @test attributes["thousands_separator"]
+    @test attributes["format"] == "Best 10"
+    @test !edit(Dict("process_importance" => 1.0))["ok"]
+    rename(old, new, changes) = QingFeng.desktop_dispatch(Dict{String,Any}("op" => "column_menu", "action" => "attributes",
+        "columns" => [old], "name" => new, "table_generation" => generation, "changes" => changes))
+    @test rename("Mass", "Weight", Dict("name_locked" => true))["ok"]
+    @test !rename("Weight", "Mass", Dict())["ok"]
+    @test startswith(QingFeng.qf_rename_column("Weight", "Mass"), "Error")
+    @test rename("Weight", "Mass", Dict("name_locked" => false))["ok"]
+    @test occursin("Renamed", QingFeng.qf_rename_column("Mass", "Weight"))
+    @test table.metadata["desktop_columns"]["Weight"]["thousands_separator"]
+end
+
 @testset "Column triangle data operations and document history" begin
     table=DataTable("Columns";columns=[Column("x",[1.0,2.0,3.0]),Column("g",["a","b","a"]),
         Column("calculated",[2.0,4.0,6.0];properties=[Formula(":x * 2")])])

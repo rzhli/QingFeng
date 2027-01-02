@@ -11,6 +11,8 @@ const _DESKTOP_PLOT_ERROR = Ref("")
 const _DESKTOP_TABLE_IDENTITY = Ref{Union{Nothing,DataTable}}(nothing)
 const _DESKTOP_TABLE_GENERATION = Ref(0)
 const _DESKTOP_DATA_VERSION = Ref(0)
+const _DESKTOP_CONTROL_PREVIEW = Ref{Union{Nothing,NamedTuple}}(nothing)
+const _DESKTOP_CONTROL_SEQUENCE = Ref(0)
 const _DESKTOP_SCRIPT_CACHE = Dict{UInt64,Tuple{AnalysisReport,String}}()
 const _DESKTOP_ROLES = ("y", "x", "by", "weight", "freq", "group")
 const _DESKTOP_OPERATIONS = Set((
@@ -92,6 +94,7 @@ function _desktop_checked(value)
 end
 
 function _desktop_clear_report!()
+    _DESKTOP_CONTROL_PREVIEW[] = nothing
     LAST_REPORT[] = nothing
     _DESKTOP_PLOT_REPORT[] = nothing
     _DESKTOP_PLOT_PATHS[] = String[]
@@ -128,6 +131,7 @@ function _desktop_plot_paths()
 end
 
 function _op_render_report_plots(request::DesktopObject, ::String)
+    _desktop_sync_control_display!(request)
     raw = get(request, "indices", Any[])
     raw isa AbstractVector || throw(ArgumentError("indices must be an array."))
     # Rust sends 0-based plot indices; convert to 1-based Julia indices.
@@ -330,6 +334,7 @@ function _desktop_launch_options(platform::Symbol, table::DataTable, raw)
             options[:on] = Symbol(on)
         end
         for (key, sym) in (("median_moving_range", :median_moving_range),
+                           ("levey_jennings_sigma", :levey_jennings_sigma),
                            ("two_sided", :two_sided), ("data_units", :data_units),
                            ("tests", :tests), ("oc_curve", :oc_curve))
             if haskey(raw, key) && raw[key] !== nothing
@@ -345,6 +350,25 @@ function _desktop_launch_options(platform::Symbol, table::DataTable, raw)
         σ !== nothing && (σ > 0 || throw(ArgumentError("Sigma must be positive.")); options[:sigma] = σ)
         α = _desktop_opt_float(raw, "alpha")
         α !== nothing && (0 < α < 1 || throw(ArgumentError("Alpha must lie between 0 and 1.")); level = 1.0 - α)
+    elseif platform === :Degradation
+        options[:application] = Symbol(get(raw, "application", "repeated_measures"))
+        options[:interval] = Symbol(get(raw, "interval", "none"))
+        options[:display_model] = Symbol(get(raw, "display_model", "auto"))
+        options[:pooled] = _desktop_boolean(raw, "pooled"; default = false)
+        for key in ("upper_spec", "lower_spec", "stability_alpha", "confidence", "alpha")
+            value = _desktop_opt_float(raw, key)
+            isnothing(value) || (options[Symbol(key)] = value)
+        end
+    elseif platform === :FitCurve
+        options[:reference] = strip(String(get(raw, "reference", "")))
+        for key in ("alpha", "lower_ratio", "upper_ratio", "samples", "seed")
+            value = _desktop_opt_float(raw, key)
+            isnothing(value) || (options[Symbol(key)] = value)
+        end
+        if haskey(raw, "mode")
+            options[:times] = parse.(Float64, split(replace(String(get(raw, "times", "")), ',' => ' ')))
+            options[:mode] = Symbol(raw["mode"])
+        end
     elseif platform === :MatchedPairs
         α = _desktop_opt_float(raw, "alpha")
         α !== nothing && (0 < α < 1 || throw(ArgumentError("Alpha must lie between 0 and 1.")); level = 1.0 - α)
@@ -411,21 +435,79 @@ function _desktop_launch_options(platform::Symbol, table::DataTable, raw)
     return options, level
 end
 
+function _desktop_control_summary(outline::OutlineNode)
+    nodes = _report_nodes!(Any[], outline, 0, Ref(0))
+    plots = _collect_plot_nodes!(Tuple{String,PlotSpec}[], outline, String[])
+    for node in nodes
+        node["kind"] == "plot" || continue
+        spec = plots[node["plot"] + 1][2]
+        if spec.kind === :capability_histogram
+            edges = spec.data["edges"]
+            node["meta"]["control_histogram"] = Dict("low" => first(edges), "width" => edges[2] - edges[1],
+                "counts" => spec.data["counts"], "mean" => spec.data["mean"])
+        elseif spec.kind === :normal_quantile_plot
+            node["meta"]["interactive"] = Dict("kind" => "normal_quantile_plot", "xlabel" => "Normal Quantile",
+                "ylabel" => spec.options["column"], "y" => spec.data["values"], "x" => spec.data["quantiles"])
+        end
+    end
+    return nodes
+end
+
 function _desktop_control_preview(report::AnalysisReport)
     panels = Any[]
     grouped = !isempty(report.input[:By])
-    for group in (grouped ? report.root.children : (report.root,))
-        plots = _collect_plot_nodes!(Tuple{String,PlotSpec}[], group, String[])
+    for group in (grouped ? report.root.children : (report.root,)), section in group.children
+        capability = section isa OutlineNode && get(section.meta, "layout", "") == "control_capability"
+        charts = capability ? first(section.children) : section
+        plots = _collect_plot_nodes!(Tuple{String,PlotSpec}[], charts, String[])
+        first_panel = length(panels) + 1
         for (_, spec) in plots
             spec.kind in (:control_chart, :cusum) || continue
             data = copy(spec.data)
             for key in ("labels", "phase")
                 data[key] = String[value === nothing || ismissing(value) ? "" : string(value) for value in data[key]]
             end
-            push!(panels, Dict("group" => grouped ? group.text : "", "data" => data, "options" => spec.options))
+            push!(panels, Dict{String,Any}("group" => grouped ? group.text : "", "data" => data, "options" => spec.options))
         end
+        capability && (panels[first_panel]["summary"] = _desktop_control_summary(last(section.children)))
     end
     return Dict("table_generation" => _DESKTOP_TABLE_GENERATION[], "chart" => String(report.input[:chart]), "panels" => panels)
+end
+
+function _desktop_control_display!(report::AnalysisReport, display)
+    display isa AbstractDict || throw(ArgumentError("'display' must be an object."))
+    secondary = get(display, "secondary", display)
+    secondary isa AbstractDict || throw(ArgumentError("'secondary' must be an object."))
+    settings = map((display, secondary)) do raw
+        parsed = Dict{String,Any}()
+        for key in ("show_points", "connect_line", "show_upper", "show_lower", "show_center", "zones", "shade_zones", "show_grid")
+            haskey(raw, key) && (parsed[key] = _desktop_boolean(raw, key))
+        end
+        haskey(raw, "extra_limit") && (parsed["extra_limit"] = _desktop_opt_float(raw, "extra_limit"))
+        parsed
+    end
+    per_response = length(QFPlatforms._CC_CHARTS[report.input[:chart]])
+    index = 0
+    changed = false
+    for (_, spec) in _collect_plot_nodes!(Tuple{String,PlotSpec}[], report.root, String[])
+        spec.kind in (:control_chart, :cusum) || continue
+        for (key, value) in settings[index % per_response + 1]
+            get(spec.options, key, nothing) === value && continue
+            spec.options[key] = value
+            changed = true
+        end
+        index += 1
+    end
+    return changed
+end
+
+function _desktop_sync_control_display!(request)
+    report = LAST_REPORT[]
+    if report !== nothing && report.platform === :ControlChart && haskey(request, "control_display") &&
+       _desktop_control_display!(report, request["control_display"])
+        fill!(_DESKTOP_PLOT_PATHS[], "")
+        _DESKTOP_PLOT_ERROR[] = ""
+    end
 end
 
 function _desktop_launch(request::AbstractDict; preview::Bool = false)
@@ -465,17 +547,34 @@ function _desktop_launch(request::AbstractDict; preview::Bool = false)
     kw = Dict{Symbol,Any}()
     isempty(options) || (kw[:options] = options)
     level === nothing || (kw[:level] = level)
-    report = run_platform(platform, table, roles; kw...)
-    preview && return _desktop_control_preview(report)
+    interactive = bound && !preview && haskey(request, "preview_id")
+    preview_id = interactive ? _desktop_integer(request, "preview_id"; max = typemax(Int)) : 0
+    cached = _DESKTOP_CONTROL_PREVIEW[]
+    _DESKTOP_CONTROL_PREVIEW[] = nothing
+    reuse = interactive && cached !== nothing && cached.id == preview_id && cached.table === table &&
+        cached.generation == _DESKTOP_TABLE_GENERATION[] && cached.version == _DESKTOP_DATA_VERSION[] &&
+        cached.roles == values && cached.options == options && cached.level == level
+    report = reuse ? cached.report : run_platform(platform, table, roles; kw...)
+    if preview
+        result = _desktop_control_preview(report)
+        _DESKTOP_CONTROL_SEQUENCE[] += 1
+        id = _DESKTOP_CONTROL_SEQUENCE[]
+        _DESKTOP_CONTROL_PREVIEW[] = (; id, table, generation = _DESKTOP_TABLE_GENERATION[],
+            version = _DESKTOP_DATA_VERSION[], roles = values, options, level, report)
+        result["preview_id"] = id
+        return result
+    end
     if platform === :ControlChart && haskey(request, "display")
-        display = request["display"]
-        display isa AbstractDict || throw(ArgumentError("'display' must be an object."))
-        for (_, spec) in _collect_plot_nodes!(Tuple{String,PlotSpec}[], report.root, String[])
-            spec.kind in (:control_chart, :cusum) || continue
-            for key in ("show_points", "connect_line")
-                haskey(display, key) && (spec.options[key] = _desktop_boolean(display, key))
-            end
-        end
+        _desktop_control_display!(report, request["display"])
+    end
+    if interactive
+        payload = reuse ? Dict("reuse_preview" => true) : _desktop_control_preview(report)
+        count = length(_collect_plot_nodes!(Tuple{String,PlotSpec}[], report.root, String[]))
+        _record_report!(SESSION[], report)
+        _DESKTOP_PLOT_REPORT[] = report
+        _DESKTOP_PLOT_PATHS[] = fill("", count)
+        _DESKTOP_PLOT_ERROR[] = ""
+        return payload
     end
     _record_report!(SESSION[], report)
     return "Completed $(platform_display_name(platform))."
@@ -643,6 +742,8 @@ function _desktop_restore_custom_design(table = require_table(SESSION[]))
             throw(ArgumentError("The saved Custom Design run order is invalid."))
         _desktop_boolean(output, "save_x"; default = false)
         _desktop_boolean(output, "include_order"; default = false)
+        _desktop_integer(output, "samples_per_run"; default = 1, min = 1, max = 1000)
+        _desktop_integer(output, "reference_runs"; default = 0, max = 100)
         # Validation only: never recreate the saved table or replace a live preview.
         specification = _desktop_custom_design(definition, "custom_design_spec")
         return Dict("dialog" => "custom_design", "definition" => definition,
@@ -905,14 +1006,56 @@ function _op_ensure_rows(request::DesktopObject, ::String)
     return "Added $added row(s)."
 end
 
+function _desktop_control_sample(request::DesktopObject)
+    table = _desktop_current_table(request)
+    report = LAST_REPORT[]
+    response = Symbol(_desktop_string(request, "control_response"))
+    report !== nothing && report.platform === :ControlChart && report.input[:chart] in (:im, :imr) &&
+        isempty(report.input[:By]) && response in report.input[:Y] ||
+        throw(ArgumentError("Reopen the individual control chart before selecting a sample."))
+    plots = _collect_plot_nodes!(Tuple{String,PlotSpec}[], report.root, String[])
+    spec = only(spec for (_, spec) in plots if spec.kind === :control_chart &&
+        spec.options["kind"] == "im" && spec.options["ylabel"] == String(response))
+    all(isnothing, spec.data["phase"]) || throw(ArgumentError("Phased charts do not use table order."))
+    values = column(table, response).data
+    plotted = spec.data["statistic"]
+    sample = _desktop_integer(request, "control_sample"; min = 1, max = length(plotted))
+    position = 0
+    for row in eachindex(values)
+        value = values[row]
+        !table.row_states.excluded[row] && value isa Real && isfinite(value) || continue
+        position += 1
+        Float64(value) == plotted[position] || break
+        position == sample && return [row]
+    end
+    throw(ArgumentError("The data have changed. Reopen the control chart."))
+end
+
 function _op_select_row_range(request::DesktopObject, ::String)
     table = require_table(SESSION[])
-    first = _desktop_integer(request, "first"; min = 1, max = n_rows(table))
-    last = _desktop_integer(request, "last"; min = 1, max = n_rows(table))
+    rows = if haskey(request, "control_sample")
+        _desktop_control_sample(request)
+    elseif haskey(request, "rows")
+        _desktop_current_table(request)
+        report = LAST_REPORT[]
+        report !== nothing && report.platform === :GraphBuilder &&
+            any(node -> node isa PlotNode && get(node.spec.data, "row_layout", nothing) == objectid(table.row_states.marker), report.root.children) ||
+            throw(ArgumentError("Reopen the Graph Builder plot before selecting rows."))
+        _desktop_integer(request, "data_version"; max = typemax(Int)) == _DESKTOP_DATA_VERSION[] ||
+            throw(ArgumentError("The data have changed. Reopen the plot before selecting rows."))
+        indices = request["rows"]
+        indices isa AbstractVector && all(index -> index isa Integer && !(index isa Bool) && 1 <= index <= n_rows(table), indices) ||
+            throw(ArgumentError("Select existing rows only."))
+        Int[index for index in indices]
+    else
+        first = _desktop_integer(request, "first"; min = 1, max = n_rows(table))
+        last = _desktop_integer(request, "last"; min = 1, max = n_rows(table))
+        min(first, last):max(first, last)
+    end
     mode = _desktop_string(request, "mode"; default = "replace")
     mode in ("replace", "add") || throw(ArgumentError("Selection mode must be replace or add."))
     mode == "replace" && fill!(table.row_states.selected, false)
-    table.row_states.selected[min(first, last):max(first, last)] .= true
+    table.row_states.selected[rows] .= true
     return "Selected $(length(selected_rows(table))) row(s)."
 end
 
@@ -988,9 +1131,14 @@ are 0-based, and page limits are 1–500. Calls serialize access to the single
 session, even if multiple Julia tasks call this function.
 
 `control_chart_preview` takes the `ControlChart` launch fields and a current
-`table_generation`. It returns `data:{table_generation,chart,panels}` without
+`table_generation`. It returns `data:{table_generation,preview_id,chart,panels}` without
 recording a launch or changing the active report. Each panel contains the
 group title, plot data and options, with labels and phases converted to text.
+For individual charts with capability analysis, the first panel of each response
+in each group also carries the formatted `summary` report nodes and histogram bins.
+Pass `preview_id` to `launch` to finish interactively. A matching preview is consumed
+once and returns `data:{reuse_preview:true}`. Otherwise the launch returns fresh
+panels. Static plot paths remain empty until explicitly requested or exported.
 
 Returns native records `{ok, message, snapshot}` or `{ok:false, message, error,
 snapshot?}`. `column_stats` returns `data:{name,kind,stats}`;
@@ -1028,8 +1176,11 @@ function desktop_dispatch(request)
             operation = _desktop_string(parsed, "op")
             operation in _DESKTOP_OPERATIONS ||
                 throw(ArgumentError("Unknown desktop operation '$operation'."))
+            operation in ("launch", "page", "table_summary", "column_width_values", "render_report_plots") ||
+                (_DESKTOP_CONTROL_PREVIEW[] = nothing)
             value = _desktop_guarded_operation(parsed, operation)
             message = value isa AbstractString ? value :
+                operation == "launch" ? "Completed Control Chart." :
                 operation == "doc_journal" ? (haskey(value, "opened_table") ? "Opened $(value["opened_table"])." : "Journal ready.") :
                 operation in ("table_options", "row_menu") ? "Table updated." :
                 startswith(operation, "formula_") ? "Formula ready." :

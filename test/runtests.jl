@@ -214,6 +214,103 @@ import QFGraph
         @test QingFeng.qf_table_title() == ""
     end
 
+    @testset "Pharmaceutical teaching tables" begin
+        function pharma_lesson(slug, dimensions, platforms)
+            table = load_table(joinpath(@__DIR__, "..", "examples", "pharma-$slug.qf"))
+            @test (n_rows(table), n_cols(table)) == dimensions
+            group = only(group for group in table.metadata["desktop_script_groups"] if group["name"] == "QingFeng")
+            sources = Dict(script.name => script.source for script in table.table_scripts)
+            reports = [only(run_script(sources[name]; table)) for name in group["items"]]
+            @test [report.platform for report in reports] == platforms
+            return table, reports
+        end
+
+        tablets, charts = pharma_lesson("tablet-production", (90, 24), [:ControlChart, :GraphBuilder, :FitYbyX])
+        @test first(charts).input[:chart] == :imr
+        @test get_property(column(tablets, :Disso), SpecLimits) === nothing
+        @test get_property(column(tablets, :Dissolution), SpecLimits).lsl == 70
+        @test count(<(70), tablets[:Dissolution]) == 14
+        attributes = tablets.metadata["desktop_columns"]
+        @test QingFeng._desktop_column_property_ids(column(tablets, :Dissolution), attributes["Dissolution"]) ==
+            ["spec_limits", "notes", "forced_values"]
+        @test QingFeng._desktop_column_property_ids(column(tablets, :Disso), attributes["Disso"]) == ["notes"]
+        preview = QingFeng._desktop_control_preview(first(charts))
+        summary = preview["panels"][1]["summary"]
+        @test first(summary)["text"] == "Dissolution Limit Summaries"
+        @test length(summary[2]["rows"]) == 2
+        histogram = only(node["meta"] for node in summary if get(node, "plotKind", "") == "capability_histogram")
+        @test histogram["lsl"] == 70 && !haskey(histogram, "usl")
+        @test sum(histogram["control_histogram"]["counts"]) == 90
+        @test histogram["control_histogram"]["mean"] ≈ 72.86056 atol=1e-5
+        outside = only(node for node in summary if get(get(node, "meta", Dict()), "presentation", "") == "nonconformance_pct")
+        @test outside["rows"][1][1:2] == ["Below LSL", "15.5556"]
+        points = QingFeng._graph_builder_points(first(charts[2].root.children).spec, tablets)
+        @test points["rows"] == 1:90 && points["y"] == tablets[:Dissolution]
+        @test points["markers"] == tablets.row_states.marker
+
+        dissolution, profiles = pharma_lesson("dissolution-doe", (102, 12),
+            vcat(fill(:FitYbyX, 4), [:FitModel, :FitCurve, :FitCurve]))
+        @test findall(==("R01"), dissolution[:Batch]) == 1:6
+        @test findall(ismissing, dissolution["DoE Setting ID"]) == 1:6
+        @test [get_property(column(dissolution, only(report.input[:Y])), ResponseLimits).middle
+               for report in profiles[1:4]] == [21.1, 37.6, 65.2, 77.6]
+        dialog = QingFeng._desktop_restore_custom_design(dissolution)
+        @test dialog["specification"]["parameters"] == 7
+        @test dialog["definition"]["runs"] == 16
+        @test [response["middle"] for response in dialog["definition"]["responses"]] == [21.1, 37.6, 65.2, 77.6]
+        @test all(response -> response["mid_d"] == 1, dialog["definition"]["responses"])
+        @test dialog["output"]["samples_per_run"] == 6
+        @test dialog["output"]["reference_runs"] == 1
+        @test dissolution.metadata["desktop_fit_model"]["random_effect"] == "Batch"
+        mixed, similarity, growth = [report.input[:result] for report in profiles[5:7]]
+        @test length(mixed.names) == 16 && mixed.omitted == 1 && "R01" ∉ mixed.names
+        @test length(mixed.models) == 4
+        model = first(mixed.models)
+        @test (model.repeats, model.degrees, model.within_df) == (6, 9, 80)
+        @test model.beta ≈ [40.033839, 23.531042, -10.125, -9.755328, -13.13572, -7.763124, -1.90036] atol = 0.001
+        @test model.component ≈ 7.6511454 atol = 0.001
+        @test model.residual ≈ 22.284854 atol = 0.001
+        @test sum(mixed.optimum.point[mixed.design.mixture]) ≈ 1
+        @test 0 < mixed.optimum.score <= 1
+        @test length(mixed.optimum.predicted) == 4
+        nodes = Dict{String,Any}[]
+        QingFeng._report_nodes!(nodes, profiles[5].root, 0, Ref(0))
+        profiler = only(node["meta"] for node in QingFeng._desktop_native(nodes)
+                        if get(get(node, "meta", Dict()), "presentation", "") == "run_profiler")
+        @test profiler["mixture"] == [0, 1]
+        @test profiler["covariance"][1][1][1] ≈ model.errors[1]^2
+        @test first(similarity.names) == "R01" && length(similarity.similarity) == 16
+        @test all(item -> item.low <= item.high && item.score <= 100, similarity.similarity)
+        @test only(similarity.curves).name == "F2"
+        @test length(growth.growth) == 17 && length(growth.curves) == 3
+        @test all(fit -> length(fit.estimates) == 3 && all(>(0), fit.estimates), growth.growth)
+        @test length(growth.design.points) == 16
+        replay(report, table) = only(run_script(only(report.script); table))
+        @test first(replay(profiles[5], dissolution).input[:result].models).beta ≈ model.beta
+        @test replay(profiles[6], dissolution).input[:result].similarity == similarity.similarity
+
+        assay, curves = pharma_lesson("bioassay", (64, 5), [:FitYbyX, :FitCurve])
+        @test first(curves).input[:By] == [:Formulation]
+        @test all(ismissing, assay["Toxicity Predictor"])
+        @test haskey(assay.metadata["cached_formulas"], "Toxicity Predictor")
+        logistic = only(last(curves).input[:results])
+        @test logistic.reference == "standard" && length(logistic.equivalence) == 9
+        @test first(logistic.separate).parameters ≈ [5.8437931, 0.5990152, 1.1068637, 0.3201996] atol = 0.001
+        potencies = Dict(item.group => item.relative for item in logistic.potencies)
+        @test [potencies[name] for name in ("test A", "test B", "test C")] ≈ [1.0522416, 1.6597227, 1.0349084] atol = 0.001
+        @test only(replay(last(curves), assay).input[:results]).statistic ≈ logistic.statistic
+
+        batches, analysis = pharma_lesson("stability", (36, 3), [:Degradation])
+        stability = only(analysis).input[:result].stability
+        @test (stability.n_intercepts, stability.n_slopes) == (4, 1)
+        @test stability.expiration ≈ 23.47505 atol = 0.01
+        @test [item.expiration for item in stability.comparisons] ≈ [23.11596, 23.47505, 29.98567] atol = 0.01
+        @test stability.joint_test.f ≈ 10.10836 atol = 0.001
+        @test stability.intercept_test.f ≈ 19.88764 atol = 0.001
+        @test stability.slope_test.f ≈ 0.329081 atol = 0.001
+        @test replay(only(analysis), batches).input[:result].stability.model == stability.model
+    end
+
     @testset "grid interaction bridge" begin
         QingFeng.SESSION[] = Session()
         dt = DataTable("grid"; columns = [Column("a", [3.0, missing, 1.0, 2.0]),

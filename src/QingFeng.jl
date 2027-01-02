@@ -661,7 +661,13 @@ The grid's double-click on a column title (and the column header's `Set Name`).
 function qf_rename_column(old, new)
     guard() do
         dt = require_table(SESSION[])
+        attrs = get(dt.metadata, "desktop_columns", Dict())
+        old != new && get(get(attrs, String(old), Dict()), "name_locked", false) === true &&
+            throw(ArgumentError("Unlock the column name '$old' in Column Info before renaming it."))
         rename_column!(dt, String(old), String(new))
+        if old != new && haskey(attrs, String(old))
+            attrs[String(new)] = pop!(attrs, String(old))
+        end
         return "Renamed '" * String(old) * "' to '" * String(new) * "'."
     end
 end
@@ -832,6 +838,31 @@ function _interactive_plot_payload(spec::PlotSpec)
     return payload
 end
 
+function _graph_builder_points(spec, table)
+    data = spec.data
+    isnothing(table) && return nothing
+    get(data, "row_layout", nothing) == objectid(table.row_states.marker) || return nothing
+    length(data["y"]) == n_rows(table) || return nothing
+    payload = Dict{String,Any}("kind" => "graph_builder", "table_generation" => _DESKTOP_TABLE_GENERATION[],
+        "data_version" => _DESKTOP_DATA_VERSION[], "rows" => collect(1:n_rows(table)), "y" => data["y"],
+        "selected" => collect(table.row_states.selected), "hidden" => collect(table.row_states.hidden),
+        "colors" => Int.(table.row_states.color), "markers" => Int.(table.row_states.marker))
+    for key in ("xlabel", "ylabel", "title")
+        payload[key] = spec.options[key]
+    end
+    if data["x_numeric"]
+        payload["x"] = data["x"]
+    else
+        labels = unique(data["x_labels"])
+        positions = Dict(label => index for (index, label) in enumerate(labels))
+        payload["x"] = Float64[positions[label] for label in data["x_labels"]]
+        payload["tick_x"] = Float64.(eachindex(labels))
+        payload["tick_labels"] = labels
+        payload["x_range"] = [0.5, length(labels) + 0.5]
+    end
+    return payload
+end
+
 function _report_nodes!(out, node, depth::Int, plots::Ref{Int})
     entry = Dict{String,Any}("id" => length(out), "depth" => depth)
     if node isa OutlineNode || node isa TitleNode || node isa TextNode
@@ -874,6 +905,9 @@ function _report_nodes!(out, node, depth::Int, plots::Ref{Int})
         meta = Dict{String,Any}(string(k) => v for (k, v) in node.spec.options)
         if node.spec.kind in _INTERACTIVE_PLOT_KINDS
             meta["interactive"] = _interactive_plot_payload(node.spec)
+        elseif node.spec.kind === :graph_builder
+            points = _graph_builder_points(node.spec, SESSION[].table)
+            isnothing(points) || (meta["interactive"] = points)
         end
         entry["meta"] = meta
         plots[] += 1

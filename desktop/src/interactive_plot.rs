@@ -4,7 +4,7 @@
 //! mouse-wheel zoom, double-click reset, point hover readouts, row-state colors/markers
 //! (including red star/asterisk outlier markers), and click-to-edit plot & axis titles.
 
-use crate::{i18n::t, payload::Value};
+use crate::{i18n::t, native, payload::Value};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, Vec2};
 
 #[derive(Clone, Debug)]
@@ -26,6 +26,7 @@ struct PlotState {
     focus_edit: bool,
     custom_w: Option<f32>,
     custom_h: Option<f32>,
+    brush_start: Option<Pos2>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,15 +70,19 @@ fn read_str_vec(v: &Value) -> Vec<String> {
 }
 
 pub(crate) fn data_bounds(vals: &[f64], extra: &[f64]) -> (f64, f64) {
+    data_bounds_iter(vals.iter().chain(extra).copied())
+}
+
+pub(crate) fn data_bounds_iter(values: impl Iterator<Item = f64>) -> (f64, f64) {
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
-    for &v in vals.iter().chain(extra.iter()) {
-        if v.is_finite() {
-            if v < lo {
-                lo = v;
+    for value in values {
+        if value.is_finite() {
+            if value < lo {
+                lo = value;
             }
-            if v > hi {
-                hi = v;
+            if value > hi {
+                hi = value;
             }
         }
     }
@@ -290,6 +295,10 @@ fn paint_dashed_polyline(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke) 
     }
 }
 
+pub fn take_selection(ui: &Ui) -> Option<Value> {
+    ui.data_mut(|data| data.remove_temp(egui::Id::new("graph_builder_selection")))
+}
+
 /// Render an interactive diagnostic plot if `meta["interactive"]` is present.
 /// Returns `true` if rendered interactively (so the caller skips PNG fallback).
 pub fn show(ui: &mut Ui, id_key: egui::Id, meta: &Value, max_width: f32) -> bool {
@@ -304,6 +313,8 @@ pub fn show(ui: &mut Ui, id_key: egui::Id, meta: &Value, max_width: f32) -> bool
     let xs = read_f64_vec(&spec["x"]);
     let ys = read_f64_vec(&spec["y"]);
     let rows = read_i64_vec(&spec["rows"]);
+    let linked = kind == "graph_builder" && rows.len() == xs.len() && xs.len() == ys.len();
+    let selected = read_bool_vec(&spec["selected"]);
     let hidden = read_bool_vec(&spec["hidden"]);
     let colors = read_i64_vec(&spec["colors"]);
     let markers = read_i64_vec(&spec["markers"]);
@@ -356,14 +367,17 @@ pub fn show(ui: &mut Ui, id_key: egui::Id, meta: &Value, max_width: f32) -> bool
             focus_edit: false,
             custom_w: None,
             custom_h: None,
+            brush_start: None,
         });
 
     let default_plot_w = match kind {
+        "graph_builder" => max_width.clamp(280.0, 620.0),
         "effect_leverage" => max_width.min(278.0).max(220.0),
         "actual_by_predicted" => max_width.min(355.0).max(270.0),
         _ => max_width.min(410.0).max(280.0),
     };
     let default_plot_h = match kind {
+        "graph_builder" => 325.0_f32,
         "effect_leverage" => 168.0_f32,
         "actual_by_predicted" => 225.0_f32,
         "residual_normal_quantile" => 235.0_f32,
@@ -462,7 +476,9 @@ pub fn show(ui: &mut Ui, id_key: egui::Id, meta: &Value, max_width: f32) -> bool
     if grip_resp.hovered() || grip_resp.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
     } else if canvas_resp.hovered() {
-        ui.ctx().set_cursor_icon(if canvas_resp.dragged() {
+        ui.ctx().set_cursor_icon(if linked {
+            egui::CursorIcon::Crosshair
+        } else if canvas_resp.dragged() {
             egui::CursorIcon::Grabbing
         } else {
             egui::CursorIcon::Grab
@@ -492,7 +508,10 @@ pub fn show(ui: &mut Ui, id_key: egui::Id, meta: &Value, max_width: f32) -> bool
     let dx_per_px = (state.x_max - state.x_min) / plot_rect.width().max(1.0) as f64;
     let dy_per_px = (state.y_max - state.y_min) / plot_rect.height().max(1.0) as f64;
 
-    if canvas_resp.dragged_by(egui::PointerButton::Primary) && !grip_resp.dragged() {
+    if linked && canvas_resp.drag_started_by(egui::PointerButton::Primary) {
+        state.brush_start = ui.input(|input| input.pointer.press_origin());
+    }
+    if !linked && canvas_resp.dragged_by(egui::PointerButton::Primary) && !grip_resp.dragged() {
         let d = canvas_resp.drag_delta();
         let shift_x = -(d.x as f64) * dx_per_px;
         let shift_y = (d.y as f64) * dy_per_px;
@@ -740,6 +759,14 @@ pub fn show(ui: &mut Ui, id_key: egui::Id, meta: &Value, max_width: f32) -> bool
 
     // Scatter points + nearest hover detection
     let hover_pos = canvas_resp.hover_pos();
+    let released = canvas_resp.drag_stopped_by(egui::PointerButton::Primary);
+    let brush = state.brush_start.zip(canvas_resp.interact_pointer_pos())
+        .map(|(start, end)| Rect::from_two_pos(start, end).intersect(plot_rect));
+    let mut brushed = Vec::new();
+    let accent = Color32::from_rgb(45, 115, 220);
+    if let Some(rect) = brush {
+        clip.rect_stroke(rect, 0.0, Stroke::new(1.2_f32, accent), egui::StrokeKind::Inside);
+    }
     let mut nearest: Option<(usize, f32, Pos2)> = None;
     let n = xs.len().min(ys.len());
     for i in 0..n {
@@ -755,11 +782,30 @@ pub fn show(ui: &mut Ui, id_key: egui::Id, meta: &Value, max_width: f32) -> bool
         let c = row_color(colors.get(i).copied().unwrap_or(0));
         let m = markers.get(i).copied().unwrap_or(0);
         paint_marker(&clip, p, c, m);
+        if linked {
+            let inside = brush.is_some_and(|rect| rect.contains(p));
+            if inside { brushed.push(rows[i]); }
+            if inside || ((brush.is_none() || ctrl) && selected.get(i) == Some(&true)) {
+                clip.circle_stroke(p, 5.5, Stroke::new(1.4_f32, accent));
+            }
+        }
         if let Some(hp) = hover_pos {
             let d = p.distance(hp);
             if d < 10.0 && nearest.is_none_or(|(_, bd, _)| d < bd) {
                 nearest = Some((i, d, p));
             }
+        }
+    }
+    if linked && (released || canvas_resp.clicked()) {
+        state.brush_start = None;
+        if !released && let Some((index, _, _)) = nearest {
+            brushed.push(rows[index]);
+        }
+        if !released || brush.is_some() {
+            let request = native!({"op":"select_row_range", "rows":brushed,
+                "mode":if ctrl { "add" } else { "replace" }, "table_generation":spec["table_generation"],
+                "data_version":spec["data_version"]});
+            ui.data_mut(|data| data.insert_temp(egui::Id::new("graph_builder_selection"), request));
         }
     }
     if let Some((idx, _, pos)) = nearest {

@@ -31,6 +31,10 @@ include!("table_commands.rs");
 include!("menu_tree.rs");
 #[path = "control_chart_builder.rs"]
 mod control_chart_builder;
+#[path = "control_chart_summary.rs"]
+mod control_chart_summary;
+#[path = "curve_models.rs"]
+mod curve_models;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Tab {
@@ -110,6 +114,7 @@ impl HeaderDrag {
 }
 #[derive(Clone, PartialEq)]
 struct LauncherOptions {
+    curves: curve_models::Options,
     cc_chart: String,
     cc_k: String,
     cc_sample_size: String,
@@ -117,6 +122,7 @@ struct LauncherOptions {
     cc_sigma: String,
     cc_range_span: String,
     cc_median_mr: bool,
+    cc_overall_sigma: bool,
     cc_span: String,
     cc_weight: String,
     cc_h: String,
@@ -128,7 +134,7 @@ struct LauncherOptions {
     cc_tests: bool,
     cc_oc_curve: bool,
     cc_capability: bool,
-    cc_show_specs: bool,
+    cc_show_specs: Option<bool>,
     cc_probability: bool,
     pc_lsl: String,
     pc_target: String,
@@ -147,6 +153,7 @@ struct LauncherOptions {
 impl Default for LauncherOptions {
     fn default() -> Self {
         Self {
+            curves: Default::default(),
             cc_chart: "auto".into(),
             cc_k: "3".into(),
             cc_sample_size: String::new(),
@@ -154,6 +161,7 @@ impl Default for LauncherOptions {
             cc_sigma: String::new(),
             cc_range_span: "2".into(),
             cc_median_mr: false,
+            cc_overall_sigma: false,
             cc_span: "3".into(),
             cc_weight: "0.2".into(),
             cc_h: "5".into(),
@@ -165,7 +173,7 @@ impl Default for LauncherOptions {
             cc_tests: false,
             cc_oc_curve: false,
             cc_capability: true,
-            cc_show_specs: false,
+            cc_show_specs: None,
             cc_probability: false,
             pc_lsl: String::new(),
             pc_target: String::new(),
@@ -305,6 +313,8 @@ pub struct Workbench {
     about_open: bool,
     launcher: Option<Launcher>,
     control_builder: Option<control_chart_builder::Builder>,
+    pending_control: Option<control_chart_builder::Builder>,
+    control_report: Option<control_chart_builder::Builder>,
     picker: Option<FilePicker>,
     picker_script: bool,
     picker_export: bool,
@@ -562,6 +572,8 @@ impl Workbench {
             about_open: false,
             launcher: None,
             control_builder: None,
+            pending_control: None,
+            control_report: None,
             picker: None,
             picker_script: false,
             picker_export: false,
@@ -646,7 +658,11 @@ impl Workbench {
         }
     }
 
-    fn submit(&mut self, request: Value) {
+    fn submit(&mut self, mut request: Value) {
+        if matches!(request["op"].as_str(), Some("publish_to_file" | "render_report_plots"))
+            && let Some(builder) = &self.control_report {
+            request["control_display"] = builder.display_request();
+        }
         // Impatient repeated clicks during startup queue one command, not several.
         if self.loading() {
             if self.pending.back() == Some(&request) {
@@ -678,6 +694,7 @@ impl Workbench {
     }
 
     fn clear_pending(&mut self) {
+        self.restore_pending_control();
         for request in self.pending.drain(..) {
             if request["op"] == "table_summary" { self.header_summary.dirty = true; }
             if request["op"] == "control_chart_preview" {
@@ -777,6 +794,10 @@ impl Workbench {
                 self.dirty = true;
             }
             let completed = self.active_request.take();
+            let finishing_control = event.op == "launch" && completed.as_ref().is_some_and(|request| !request["preview_id"].is_null());
+            if finishing_control && !event.result.as_ref().is_ok_and(|reply| reply.ok && reply.snapshot.is_some()) {
+                self.restore_pending_control();
+            }
             if event.op == "control_chart_preview" {
                 if let Some(builder) = &mut self.control_builder {
                     builder.receive(event.result, self.snapshot.table_generation);
@@ -886,6 +907,7 @@ impl Workbench {
                     }
                 }
                 Ok(reply) => {
+                    let mut next_control = None;
                     let column_menu_changed = event.op == "column_menu" && reply.ok
                         && reply.data.as_ref().is_some_and(|data| data["changed"] == true);
                     let row_filter_changed = event.op == "row_filter_apply"
@@ -913,6 +935,8 @@ impl Workbench {
                         self.row_filter = None;
                         self.data_filter = None;
                         self.control_builder = None;
+                        self.pending_control = None;
+                        self.control_report = None;
                         self.last_control_setup = None;
                         self.table_filter = None;
                         self.row_editor = None;
@@ -1043,6 +1067,9 @@ impl Workbench {
                             self.output = reply.message.clone();
                         }
                         if let Some(data) = reply.data {
+                            if finishing_control && !changed_table {
+                                next_control = self.finished_control(&data);
+                            }
                             if event.op=="column_menu" {
                                 if let Some(dialog)=&mut self.column_dialog {dialog.receive(&data);}
                                 if data["changed"]==true {
@@ -1090,7 +1117,8 @@ impl Workbench {
                                 if let Some(mut fit) = self.column_autofit.take() {
                                     if fit.generation == self.snapshot.table_generation
                                         && self.snapshot.columns.iter().any(|c| c.name == fit.column) {
-                                        match fit.receive(ctx, &data) {
+                                        let attributes = &self.snapshot.column_options["attributes"][fit.column.as_str()];
+                                        match fit.receive(ctx, &data, attributes) {
                                             Ok(true) => {
                                                 self.column_width_apply.insert(fit.column, fit.width);
                                                 if let Some((next_col, next_num)) = self.column_autofit_queue.pop_front() {
@@ -1447,7 +1475,7 @@ impl Workbench {
                         }
                     }
                     if let Some(snapshot) = reply.snapshot {
-                        let report_replaced = (matches!(
+                        let report_replaced = ((!finishing_control || reply.ok) && matches!(
                             event.op.as_str(),
                             "run_script"
                                 | "run_table_script"
@@ -1466,6 +1494,7 @@ impl Workbench {
                             || self.snapshot.report.nodes.len() != snapshot.report.nodes.len()
                             || self.snapshot.report.title != snapshot.report.title;
                         if report_replaced {
+                            self.control_report = next_control.filter(|_| snapshot.report.platform == "ControlChart");
                             self.report_seq = self.report_seq.wrapping_add(1);
                             self.pending_plot_render = false;
                             self.requested_plot_renders.clear();
@@ -1947,8 +1976,9 @@ impl Workbench {
                     self.open_data_filter();
                 }
                 button(ui, Icon::WindowLayout, "", false).on_hover_text(t("Tabulate", "制表"));
-                button(ui, Icon::Graph, "", false)
-                    .on_hover_text(t("Graph Builder", "图形生成器"));
+                if button(ui, Icon::Graph, "", loaded).on_hover_text(t("Graph Builder", "图形生成器")).clicked() {
+                    self.launch_dialog("GraphBuilder");
+                }
                 for (icon, platform, label) in [
                     (Icon::Report, "Distribution", t("Distribution", "分布")),
                     (Icon::Fit, "FitYbyX", t("Fit Y by X", "以 X 拟合 Y")),
@@ -3097,7 +3127,29 @@ impl Workbench {
                     .exact_height(line)
                     .frame(egui::Frame::new().fill(Color32::from_gray(247)))
                     .show_inside(ui, |ui| {
-                        ui.weak(t("▹  Labels", "▹  标记"));
+                        ui.horizontal(|ui| {
+                            let (icon, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                            crate::menu_bar::paint(ui.painter(), icon, crate::menu_bar::Glyph::Tag);
+                            ui.spacing_mut().button_padding.y = 1.0;
+                            ui.menu_button(t("Tags", "标签"), |ui| {
+                                let mut tags = BTreeMap::<&str, Vec<&String>>::new();
+                                for column in &self.snapshot.columns {
+                                    let labels = &self.snapshot.column_options["attributes"][&column.name]["tags"];
+                                    for tag in labels.as_array().into_iter().flatten().filter_map(Value::as_str) {
+                                        tags.entry(tag).or_default().push(&column.name);
+                                    }
+                                }
+                                if tags.is_empty() { ui.weak(t("No column tags", "无列标签")); }
+                                for (tag, names) in tags {
+                                    if ui.button(format!("{tag} ({})", names.len())).clicked() {
+                                        self.selected_column = names[0].clone();
+                                        self.selected_columns = names.into_iter().cloned().collect();
+                                        self.selected_cell = None;
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
                     });
                 let cf_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.column_filter)
@@ -3172,7 +3224,11 @@ impl Workbench {
                                 });
                                 let is_sel = this.selected_column == col.name
                                     || this.selected_columns.contains(&col.name);
-                                let (resp, text_w) = column_list_name(ui, is_sel, &col.name, line);
+                                let hidden = col_attrs[&col.name]["hidden"] == true;
+                                let reserved = if has_formula { 16.0 } else { 0.0 }
+                                    + if hidden { 18.0 } else { 0.0 }
+                                    + if other_props.is_empty() { 0.0 } else { 18.0 };
+                                let (resp, text_w) = column_list_name(ui, is_sel, &col.name, line, reserved);
                                 let resp = resp.on_hover_text(&col.data_type);
                                 let mut badge_clicked = false;
                                 let mut next_bx = resp.rect.left() + 3.0 + text_w + 2.0;
@@ -3180,9 +3236,7 @@ impl Workbench {
                                 // Formula "+" badge (opens Formula Editor on click)
                                 if has_formula {
                                     let badge_size = egui::vec2(14.0, (line * 0.72).clamp(12.0, 15.0));
-                                    let bx = next_bx
-                                        .min(resp.rect.right() - badge_size.x - if other_props.is_empty() { 2.0 } else { 16.0 })
-                                        .max(resp.rect.left() + 2.0);
+                                    let bx = next_bx;
                                     let by = resp.rect.center().y - badge_size.y * 0.5;
                                     let badge_rect = egui::Rect::from_min_size(egui::pos2(bx, by), badge_size);
                                     let badge_id = ui.id().with(("col_formula_plus", &col.name));
@@ -3219,19 +3273,35 @@ impl Workbench {
                                     next_bx = bx + badge_size.x + 2.0;
                                 }
 
+                                if hidden {
+                                    let icon = egui::Rect::from_center_size(egui::pos2(next_bx + 8.0, resp.rect.center().y), egui::vec2(16.0, 16.0));
+                                    let badge = ui.interact(icon, ui.id().with(("col_hidden", &col.name)), egui::Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(t("Hidden — click to show this column", "已隐藏，单击显示此列"));
+                                    crate::menu_bar::paint(ui.painter(), icon, crate::menu_bar::Glyph::Mask);
+                                    if badge.clicked() {
+                                        badge_clicked = true;
+                                        pending_col_prop = Some((col.name.clone(), crate::column_menu::Action::Request(native!({
+                                            "op":"column_menu", "action":"flag", "flag":"hidden", "enabled":false,
+                                            "columns":[col.name], "table_generation":table_gen
+                                        }))));
+                                    }
+                                    next_bx += 18.0;
+                                }
+
                                 // Other column properties "*" badge
                                 if !other_props.is_empty() {
-                                    let badge_size = egui::vec2(13.0, (line * 0.68).clamp(11.0, 14.0));
+                                    let badge_size = egui::vec2(16.0, line);
                                     let bx = next_bx
                                         .min(resp.rect.right() - badge_size.x - 2.0)
                                         .max(resp.rect.left() + 2.0);
-                                    let by = resp.rect.top() + 0.5;
+                                    let by = resp.rect.top();
                                     let badge_rect = egui::Rect::from_min_size(egui::pos2(bx, by), badge_size);
                                     let badge_id = ui.id().with(("col_prop_star", &col.name));
                                     let badge = ui
                                         .interact(badge_rect, badge_id, egui::Sense::click())
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(other_props.join(", "));
+                                        .on_hover_text(other_props.iter().map(|key| crate::column_menu::property_menu_entry(key).0).collect::<Vec<_>>().join(", "));
                                     badge_clicked |= badge.clicked() || badge.secondary_clicked();
                                     if ui.is_rect_visible(badge_rect) {
                                         if badge.hovered() {
@@ -3241,21 +3311,16 @@ impl Workbench {
                                                 Color32::from_rgba_unmultiplied(43, 108, 176, 36),
                                             );
                                         }
-                                        ui.painter().text(
-                                            badge_rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            "✳",
-                                            egui::FontId::proportional(9.5),
-                                            if is_sel || badge.hovered() {
-                                                BLUE
-                                            } else {
-                                                Color32::from_gray(65)
-                                            },
-                                        );
+                                        let center = badge_rect.center();
+                                        let ink = if badge.hovered() { BLUE } else { ui.visuals().strong_text_color() };
+                                        for ray in 0..4 {
+                                            let arm = egui::Vec2::angled(ray as f32 * std::f32::consts::FRAC_PI_4) * 5.5;
+                                            ui.painter().line_segment([center - arm, center + arm], (1.7_f32, ink));
+                                        }
                                     }
                                     egui::Popup::menu(&badge).show(|ui| {
                                         ui.set_min_width(130.0);
-                                        for pid in &col_props {
+                                        for pid in &other_props {
                                             let (lbl, act) = crate::column_menu::property_menu_entry(pid);
                                             if ui.button(lbl).clicked() {
                                                 pending_col_prop = Some((col.name.clone(), act));
@@ -3317,7 +3382,7 @@ impl Workbench {
                                         .filter(|c| self.selected_column == c.name || self.selected_columns.contains(&c.name))
                                         .count();
                                     let hdr = format!("{gname} ({}/{sel_cnt})", members.len());
-                                    let default_open = !filter_q.is_empty() || members.len() <= 20;
+                                    let default_open = !filter_q.is_empty() || sel_cnt > 0 || members.len() <= 8;
                                     egui::CollapsingHeader::new(hdr)
                                         .id_salt(("col_grp", table_gen, &gname, !filter_q.is_empty()))
                                         .default_open(default_open)
@@ -3780,11 +3845,8 @@ impl Workbench {
                 .on_hover_text(value);
             // Long Float64 strings can clip their sign when right-aligned.
             // Compact the display only; editing and copying keep the raw value.
-            let format=self.snapshot.column_options["attributes"][col.name.as_str()]["format"].as_str().unwrap_or("");
-            let display = if let Some(places)=format.strip_prefix("Fixed Dec ").and_then(|v|v.parse::<usize>().ok()).filter(|p|*p<=12) {
-                value.parse::<f64>().ok().map(|v|std::borrow::Cow::Owned(format!("{v:.places$}")))
-                    .unwrap_or_else(||crate::table_layout::display_cell(value,col.data_type=="Numeric"))
-            } else {crate::table_layout::display_cell(value, col.data_type == "Numeric")};
+            let display = crate::table_layout::formatted_cell(value, col.data_type == "Numeric",
+                &self.snapshot.column_options["attributes"][col.name.as_str()]);
             let (pos, align) = if col.data_type == "Numeric" {
                 (
                     rect.right_center() - egui::vec2(5.0, 0.0),
@@ -4016,11 +4078,12 @@ impl Workbench {
                     if !filtered && page.offset == 0 && page.rows.len() == page.total {
                         for tcol in targets {
                             if let Some(ci) = columns.iter().position(|c| c.name == tcol.name) {
-                                let width = crate::table_layout::fit_values(
+                                let width = crate::table_layout::fit_column_values(
                                     ui.ctx(),
                                     crate::table_layout::fit_header(ui.ctx(), &tcol.name),
                                     page.rows.iter().filter_map(|row| row.get(ci)).map(String::as_str),
                                     tcol.data_type == "Numeric",
+                                    &self.snapshot.column_options["attributes"][tcol.name.as_str()],
                                 );
                                 self.column_width_apply.insert(tcol.name, width);
                             }
@@ -4556,7 +4619,11 @@ impl Workbench {
                     }
                 },
             );
-            ui.heading(crate::fit_report::label(&self.snapshot.report.title));
+            if let Some(builder) = &mut self.control_report {
+                builder.report_toolbar(ui);
+            } else {
+                ui.heading(crate::fit_report::label(&self.snapshot.report.title));
+            }
             let is_stepwise = self
                 .snapshot
                 .report
@@ -4647,6 +4714,7 @@ impl Workbench {
         if !self.snapshot.plot_error.is_empty() {
             ui.colored_label(RED, &self.snapshot.plot_error);
         }
+        if self.show_control_report(ui) { return; }
         let root_layout = self.snapshot.report.nodes.first().and_then(|n| n.meta["layout"].as_str()).unwrap_or("");
         let is_fit = root_layout == "fit_group";
         let is_formula_profiler = root_layout == "formula_profiler";
@@ -4690,6 +4758,9 @@ impl Workbench {
                     );
                 }
             });
+        if let Some(request) = crate::interactive_plot::take_selection(ui) {
+            self.submit(request);
+        }
         missing_plots.retain(|idx| !self.requested_plot_renders.contains(idx));
         missing_plots.sort_unstable();
         missing_plots.dedup();
@@ -5252,6 +5323,7 @@ impl Workbench {
             egui::Window::new(t("Launch Analysis", "启动分析"))
                 .open(&mut open)
                 .default_width(800.0)
+                .vscroll(true)
                 .collapsible(false)
                 .show(ctx, |ui| {
                     egui::ComboBox::from_id_salt("platform_choice")
@@ -5304,8 +5376,7 @@ impl Workbench {
                                             .to_lowercase()
                                             .contains(&launcher.search.to_lowercase())
                                     }) {
-                                        if ui
-                                            .selectable_label(
+                                        let source = ui.add(egui::Button::selectable(
                                                 launcher.selected.contains(&col.name),
                                                 RichText::new(format!(
                                                     "{} {}",
@@ -5313,12 +5384,12 @@ impl Workbench {
                                                     col.name
                                                 ))
                                                 .color(model_color(col)),
-                                            )
-                                            .clicked()
-                                        {
-                                            if !launcher.selected.remove(&col.name) {
-                                                launcher.selected.insert(col.name.clone());
-                                            }
+                                            ).sense(egui::Sense::click_and_drag()));
+                                        if source.drag_started() {
+                                            source.dnd_set_drag_payload(col.name.clone());
+                                        }
+                                        if source.clicked() && !launcher.selected.remove(&col.name) {
+                                            launcher.selected.insert(col.name.clone());
                                         }
                                     }
                                 });
@@ -5328,44 +5399,30 @@ impl Workbench {
                             ui.set_width(370.0);
                             ui.strong(t("Cast Selected Columns into Roles", "将选定列指定给角色"));
                             for role in &platform.roles {
+                                let curve = launcher.platform == "FitCurve";
+                                let profiles = curve && launcher.roles.get("y").is_some_and(|names| names.len() > 1);
+                                if profiles && role.key == "by" {
+                                    launcher.roles.remove("by");
+                                    continue;
+                                }
+                                let label = match role.key.as_str() {
+                                    "x" if profiles => t("Z, Factors", "Z，因子"),
+                                    "x" if curve => t("X, Regressor", "X，自变量"),
+                                    "group" if curve => t("Group", "组"),
+                                    _ => role.label.as_str(),
+                                };
+                                let required = role.min > 0 || (profiles && role.key == "group") || (curve && !profiles && role.key == "x");
                                 ui.horizontal(|ui| {
-                                    if ui
-                                        .add_sized([145.0, 30.0], egui::Button::new(&role.label))
-                                        .on_hover_text(t("Assign selected columns", "指定选定列"))
-                                        .clicked()
-                                    {
-                                        let selected: Vec<_> = self
-                                            .snapshot
-                                            .columns
-                                            .iter()
-                                            .filter(|c| {
-                                                launcher.selected.contains(&c.name)
-                                                    && (role.kinds == "any" || c.kind == role.kinds)
-                                            })
-                                            .map(|c| c.name.clone())
-                                            .collect();
-                                        let assigned =
-                                            launcher.roles.entry(role.key.clone()).or_default();
-                                        if role.max == 1 {
-                                            assigned.clear();
-                                        }
-                                        for name in selected {
-                                            if !assigned.contains(&name)
-                                                && (role.max < 0
-                                                    || assigned.len() < role.max as usize)
-                                            {
-                                                assigned.push(name);
-                                            }
-                                        }
-                                    }
-                                    egui::Frame::group(ui.style()).fill(Color32::WHITE).show(
+                                    let button = ui.add_sized([145.0, 30.0], egui::Button::new(label))
+                                        .on_hover_text(t("Assign selected columns or drop a column here", "指定选定列，或将列拖到此处"));
+                                    let slot = egui::Frame::group(ui.style()).fill(Color32::WHITE).show(
                                         ui,
                                         |ui| {
                                             ui.set_min_size(egui::vec2(175.0, 45.0));
                                             let assigned =
                                                 launcher.roles.entry(role.key.clone()).or_default();
                                             if assigned.is_empty() {
-                                                ui.weak(if role.min > 0 {
+                                                ui.weak(if required {
                                                     t("Required", "必需")
                                                 } else {
                                                     t("Optional", "可选")
@@ -5385,6 +5442,26 @@ impl Workbench {
                                             }
                                         },
                                     );
+                                    let dropped = button.dnd_release_payload::<String>()
+                                        .or_else(|| slot.response.dnd_release_payload::<String>());
+                                    if button.clicked() || dropped.is_some() {
+                                        let selected: Vec<_> = self.snapshot.columns.iter().filter(|column| {
+                                            let picked = dropped.as_deref().map_or_else(
+                                                || launcher.selected.contains(&column.name), |name| name == &column.name);
+                                            picked && (role.kinds == "any" || column.kind == role.kinds)
+                                        }).map(|column| column.name.clone()).collect();
+                                        if !selected.is_empty() {
+                                            let assigned = launcher.roles.entry(role.key.clone()).or_default();
+                                            let maximum = if curve && !profiles && role.key == "x" { 1 } else { role.max };
+                                            if maximum == 1 { assigned.clear(); }
+                                            for name in selected {
+                                                if !assigned.contains(&name) && (maximum < 0 || assigned.len() < maximum as usize) {
+                                                    assigned.push(name);
+                                                }
+                                            }
+                                            launcher.selected.clear();
+                                        }
+                                    }
                                 });
                             }
                             if launcher.platform == "DOE" {
@@ -5393,7 +5470,8 @@ impl Workbench {
                             if launcher.platform == "ControlChart" {
                                 ui.separator();
                                 ui.strong(t("Chart Options", "控制图选项"));
-                                launcher.options.control_fields(ui, &self.snapshot.columns);
+                                let responses = launcher.roles.get("y").map_or(&[][..], Vec::as_slice);
+                                launcher.options.control_fields(ui, &self.snapshot, responses);
                             } else if launcher.platform == "ProcessCapability" {
                                 ui.separator();
                                 ui.strong(t("Spec Limits (optional override)", "规格限（可选覆盖）"));
@@ -5415,6 +5493,10 @@ impl Workbench {
                                     ui.label(""); ui.label("");
                                     ui.end_row();
                                 });
+                            } else if matches!(launcher.platform.as_str(), "Degradation" | "FitCurve") {
+                                let grouped = launcher.roles.get("group").is_some_and(|names| !names.is_empty());
+                                let multiple = launcher.roles.get("y").is_some_and(|names| names.len() > 1);
+                                launcher.options.curves.fields(ui, &launcher.platform, grouped, multiple);
                             } else if launcher.platform == "MatchedPairs" {
                                 ui.horizontal(|ui| {
                                     ui.label("Alpha:");
@@ -5485,6 +5567,10 @@ impl Workbench {
                             ui.strong(t("Action", "操作"));
                             let valid = platform.roles.iter().all(|r| {
                                 launcher.roles.get(&r.key).map_or(0, Vec::len) >= r.min as usize
+                            }) && (launcher.platform != "FitCurve" || match launcher.roles.get("y").map_or(0, Vec::len) {
+                                1 => launcher.roles.get("x").is_some_and(|names| names.len() == 1),
+                                3.. => launcher.roles.get("group").is_some_and(|names| names.len() == 1),
+                                _ => false,
                             });
                             if ui
                                 .add_enabled(
@@ -5521,6 +5607,10 @@ impl Workbench {
                     if !o.pc_sigma.trim().is_empty() { map["sigma"] = native!(o.pc_sigma.clone()); }
                     if !o.alpha.trim().is_empty() { map["alpha"] = native!(o.alpha.clone()); }
                     req["options"] = map;
+                } else if matches!(launcher.platform.as_str(), "Degradation" | "FitCurve") {
+                    let grouped = launcher.roles.get("group").is_some_and(|names| !names.is_empty());
+                    let multiple = launcher.roles.get("y").is_some_and(|names| names.len() > 1);
+                    req["options"] = launcher.options.curves.request(&launcher.platform, grouped, multiple);
                 } else if launcher.platform == "MatchedPairs" && !launcher.options.alpha.trim().is_empty() {
                     req["options"] = native!({"alpha": launcher.options.alpha.clone()});
                 } else if launcher.platform == "GraphBuilder" {
@@ -5925,6 +6015,7 @@ impl Workbench {
             Tab::EasyDoe => t("Easy DOE - QingFeng", "轻松实验设计 - QingFeng").into(),
             Tab::Design => t("DOE - Custom Design - QingFeng", "实验设计 - 定制设计 - QingFeng").into(),
             Tab::Data => format!("{} - QingFeng", self.snapshot.title),
+            Tab::Report if self.control_report.is_some() => control_chart_builder::title(&self.snapshot),
             Tab::Report => format!("{} - QingFeng", self.snapshot.report.title),
             Tab::Script => t("Log - QingFeng", "日志 - QingFeng").into(),
         }
@@ -6837,6 +6928,7 @@ impl eframe::App for Workbench {
                     .with_inner_size(match view {
                         Tab::EasyDoe => [1360.0, 1080.0],
                         Tab::Design => [830.0, 890.0],
+                        Tab::Report if self.control_report.is_some() => [1440.0, 820.0],
                         _ => [1120.0, 760.0],
                     })
                     .with_min_inner_size([700.0, 450.0]),
@@ -6988,7 +7080,7 @@ fn entry_column_at(rect: egui::Rect, pos: egui::Pos2, existing: usize) -> usize 
     existing + ((pos.x - rect.left()).max(0.0) / TABLE_COLUMN_WIDTH).floor() as usize + 1
 }
 
-fn column_list_name(ui: &mut Ui, selected: bool, name: &str, height: f32) -> (egui::Response, f32) {
+fn column_list_name(ui: &mut Ui, selected: bool, name: &str, height: f32, reserved: f32) -> (egui::Response, f32) {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
         egui::Sense::click(),
@@ -7004,13 +7096,13 @@ fn column_list_name(ui: &mut Ui, selected: bool, name: &str, height: f32) -> (eg
     let font = egui::TextStyle::Body.resolve(ui.style());
     let visuals = ui.style().interact_selectable(&response, selected);
     let galley = ui.painter().layout_no_wrap(name.to_owned(), font, visuals.text_color());
-    let text_width = galley.size().x;
+    let text_width = galley.size().x.min((rect.width() - reserved - 5.0).max(0.0));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
         if selected || response.hovered() || response.has_focus() {
             painter.rect_filled(rect, 1.0, visuals.weak_bg_fill);
         }
-        painter.galley(
+        painter.with_clip_rect(rect.with_max_x(rect.right() - reserved)).galley(
             egui::pos2(rect.left() + 3.0, rect.center().y - galley.size().y * 0.5),
             galley,
             visuals.text_color(),
@@ -7174,7 +7266,7 @@ fn render_nodes(
                 .show(ui, |ui| {
                     let (pairs, left_width) = match node.meta["layout"].as_str() {
                         Some("control_capability") if ui.clip_rect().width() >= 1050.0 => (1, 390.0),
-                        Some("capability") if ui.clip_rect().width() >= 620.0 => (2, 295.0),
+                        Some("capability") if ui.available_width() >= 540.0 => (2, (ui.available_width() - 8.0).min(800.0) / 2.0),
                         _ => (0, 0.0),
                     };
                     let mut child = i + 1;
@@ -7207,6 +7299,16 @@ fn render_nodes(
                 ui.label(&node.text);
             }
             "table" => {
+                if matches!(node.meta["presentation"].as_str(), Some("control_summary" | "capability_indices" | "nonconformance_pct")) {
+                    control_chart_summary::table(ui, node);
+                    i += 1;
+                    continue;
+                }
+                if node.meta["presentation"] == "run_profiler" {
+                    curve_models::profile(ui, egui::Id::new(("run_profiler", report_seq, node.id)), &node.meta);
+                    i += 1;
+                    continue;
+                }
                 let label_bg = if ui.visuals().dark_mode {
                     Color32::from_gray(48)
                 } else {
@@ -7275,6 +7377,11 @@ fn render_nodes(
                 ui.add_space(10.0);
             }
             "plot" => {
+                if !node.meta["control_histogram"].is_null() {
+                    control_chart_summary::histogram(ui, &node.meta);
+                    i += 1;
+                    continue;
+                }
                 let plot_width = node.meta["display_width"].as_f64().unwrap_or(650.0) as f32 * tools.zoom;
                 if crate::interactive_plot::show(
                     ui,
@@ -7373,6 +7480,7 @@ fn platform_label<'a>(name: &str, fallback: &'a str) -> &'a str {
         "Recurrence" => t("Recurrence", "重复发生分析"),
         "ReliabilityGrowth" => t("Reliability Growth", "可靠性增长"),
         "Degradation" => t("Degradation", "退化"),
+        "FitCurve" => t("Fit Curve", "拟合曲线"),
         "ReliabilityForecast" => t("Reliability Forecast", "可靠性预测"),
         _ => fallback,
     }

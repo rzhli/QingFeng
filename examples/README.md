@@ -118,3 +118,55 @@ This directory contains self-contained `.qf` (Arrow IPC) example data tables wit
 1. Open `examples/polymer-formulation-bo.qf` and click **`Bayes Opt Start Up Script for Next Batch`** — QingFeng automatically loads the sibling 5,000-point feasible candidate set (`examples/polymer-formulation-candidates.qf`), fits 4 heterogeneous GP models (all LOO $R^2 > 0.60$), enters **`Phase: Refine Model`**, and proposes a 2-run batch (`Max Expected Improvement` + `Max Bayesian Desirability Std Dev`).
 2. Explore the **Bayesian Optimization Batch Customizer**: switch between all 6 acquisition criteria (`Expected Improvement`, `Bayesian Desirability`, `Bayesian Desirability Std Dev`, `Upper Confidence Bound`, `Multimodel Prediction Variance`, `MaxPro Space Filling`), click candidate points on the interactive tradeoff scatter plot to add them to the batch, or open **Generate Constrained (Hit-and-Run)...** to synthesize a fresh linearly & cardinality constrained candidate set.
 3. Switch to **Current Model** to inspect the optimization progress curve, replicate variability warnings, diagnostics table, and interactive GP **Prediction Profiler** (with 95% confidence bands and `Maximize Desirability`), and switch to individual **Response** tabs to inspect LOO Actual vs Predicted plots and factor sensitivities.
+
+---
+
+## 5. Pharmaceutical Sciences / 药学统计教学
+
+In **Home → Sample Index**, filter for `pharma-`, double-click a table and expand **Scripts → QingFeng**. The four tables come from `261202 Teaching Statistics in Pharmaceutical Sciences.jrn`. Timestamps refer to *JMP for Teaching Statistics in Pharmaceutical Sciences*.
+
+在 **首页 → 样本索引** 搜索 `pharma-`，双击打开下表，展开 **脚本 → QingFeng**。每张表的 `Video` 表变量提供视频定位和操作提示。数据取自日志中的建表语句，保留原始精度和行序。
+
+| File / 文件 | Rows × columns / 行 × 列 | Video / 视频 | QingFeng 练习与视频对照 |
+|---|---:|---|---|
+| [pharma-tablet-production.qf](pharma-tablet-production.qf) | 90 × 24 | 06:35、07:38 | 对 `Dissolution` 做 I-MR 控制图和过程能力分析，再按 `Screen Size` 比较。14 条记录低于规格下限 70。原脚本 `Control Chart and Distribution` 用的是无列规格限的 `Disso`，只画单值图。 |
+| [pharma-dissolution-doe.qf](pharma-dissolution-doe.qf) | 102 × 12 | 10:45、14:19、16:29 | 分别查看 60、120、240、360 四个时间点的批内分布。前 6 行是参比批 `R01`，设计编号和四个因子留空。其余 16 批各 6 片，视频混合模型的实验单位是批次，不是单片。 |
+| [pharma-bioassay.qf](pharma-bioassay.qf) | 64 × 5 | 18:49、21:49 | 按 `Formulation` 查看 `log Conc` 与 `Toxicity` 散点图。视频以 `standard` 为参比，比较三种试验制剂的相对效价。 |
+| [pharma-stability.qf](pharma-stability.qf) | 36 × 3 | 23:55、26:48 | 按 `Batch Number` 做稳定性分析，脚本指定下限 95 mg/Kg。视频采用不同截距、共同斜率，单侧 95% 置信下限最早在约 23.48 个月与规格线相交。原表注明月份为假定单位。 |
+
+### 片剂生产：从列属性到控制图
+
+1. 打开 `pharma-tablet-production.qf`，在数据表左侧展开 `Lot Acceptance etc.`，单击 `Dissolution` 右侧的 **✳**。菜单依次是 **规格限（Spec Limits）**、**注释（Notes）**、**强制值（Forced Values）**，由列属性决定。`Disso` 没有规格限，不能与 `Dissolution` 混用。
+2. 选择 **规格限**，下限是 `70`，目标、上限的 `.` 表示未设置。左侧可切换属性；**应用**保存并保留窗口，**确定**保存后关闭，**取消**只放弃尚未应用的修改。强制值按行编辑，保存为列属性，不会替换观测值。
+3. 选择 **分析 → 质量和过程 → 控制图生成器**，拖入 `Dissolution`。单值图和移动极差图旁会显示控制限汇总、直方图、过程汇总、组内与总体能力指数和不合格率；窄窗口下向下滚动查看。控制限由数据估计，不是规格下限 `70`。两张图可以分别切换连线、点、分区和控制线。
+4. 用 **列切换器** 切到 `Disso`，对比无规格限时的图形。预览不发布报告；单击 **完成** 才生成报告。其他带规格上限或下限的连续列也可使用此流程。
+
+**完成后仍能操作控制图**。表和分析参数未变且预览仍有效时，完成会沿用预览结果和当前视图。切换到 **完整报告** 或发布 HTML 时才按需生成静态图。
+
+- 拖动图内区域平移，滚轮或触控板捏合以指针为中心缩放，按住 `Shift` 拖框放大。拖动坐标轴只缩放该轴，拖右下角调整图幅。双击复位坐标轴，**适合窗口** 同时恢复图幅。单值图和移动极差图共用横轴。
+- 悬停查看样本值，单击联动标出同一样本。右键 **控制限 → Sigma** 选择移动极差、移动极差中位数或 `Levey Jennings`（整体样本标准差）。**设置控制限** 可调 K 和指定 Sigma；**添加控制限** 可另画一条参考线，不改变统计结果或列规格限。
+- 右键 **行** 可定位标记点、复制选中样本。完成后，未按 `By` 分组且未指定阶段的单值主图还可选择对应的数据表行。**行图例** 区分普通点和标记点；**复制图形** 复制当前可见的图形区域。
+
+数据表左侧的眼镜图标表示该列在表格中隐藏，单击可恢复显示。底部 **标签（Tags）** 可一次选中带有同一标签的列。控制图默认沿用各列的 **显示为图形参考线** 设置；可在 **控制限[1] → 规格限** 单独覆盖，右键选 **使用列设置** 恢复，不会改写列属性。
+
+### 用定制设计做溶出度试验
+
+`Dissolution DoE` 是教学数据表名，不是单独的平台。打开 `pharma-dissolution-doe.qf` 后，有两条路径：
+
+- **分析原始观测**：在 **脚本 → QingFeng** 中选择 `Random intercept and joint profiler`、`F2 comparisons and Curve DOE` 或 `Weibull growth and Curve DOE`，无需重新生成试验。
+- **修改设计**：在 **脚本 → Design → DOE Dialog** 打开可编辑的定制设计。点 **后退** 可修改因子和响应。重新生成的是新试验表，不会把教学观测复制到新方案，也不保证重现原试验顺序。取样数、参比数和目标意愿值保存在 `.qf` 的设计设置中，不能仅靠复制 DOE 脚本文本恢复。
+
+也可以从 **实验设计 → 定制设计** 开始，手动配置同一类试验：
+
+1. 添加两个**混料**因子 `Polymer A`（0.725–0.875）、`Polymer B`（0.125–0.275），两者之和为 1。添加两个**连续**工艺因子 `Total Polymer`（0.12–0.18）、`Compression Force`（1500–2500）。
+2. 添加 `Dissolution 60`、`Dissolution 120`、`Dissolution 240`、`Dissolution 360` 四个响应，选择 **匹配目标**，目标值依次为 21.1、37.6、65.2、77.6。各响应的下限、上限为目标值减、加 10，重要性均为 1。在 **目标值…** 中设置下限、目标和上限的意愿值为 0.0183、1、0.0183；目标值留空时使用上下限的中点。
+3. **模型 → 交互作用 → 替换模型：混料 × 工艺** 生成 7 项：2 个混料主效应、4 个混料与工艺的交互项、1 个工艺间交互项，不含截距。选择 D 最优、16 次试验，额外重复试验次数为 0。
+4. 生成设计后，在 **输出选项** 中将 **每次试验的取样数** 设为 6、**参比试验数** 设为 1，再点 **制表**。结果为 `(16 + 1) × 6 = 102` 行。`Run ID` 标识试验，`Sample ID` 标识同次试验内的样本。`R01` 留空因子，`A01`–`A16` 各有 6 行。**这 6 行是同批取样，不是 6 次独立试验。** 不需要分组取样的设计保留默认值 1 和 0。
+
+### 从实测数据到分析报告
+
+- **拟合模型**：新表填入实测响应后，运行 `Random Intercept (REML)`，或选择 **分析 → 拟合模型 → 标准最小二乘法**，以四个响应为 Y、`Run ID`（原表为 `Batch`）为随机效应，选中四个因子后使用 **宏 → 混料 × 工艺**。此处支持单随机截距、等组大小、组内恒定的连续或混料因子。因子全空的参比组不参与回归。所有响应都设置了匹配目标和上下限时，可在预测刻画器中查看联合意愿值；局部优化只考虑因子边界及混料和约束。
+- **拟合曲线**：在 **分析 → 专业建模 → 拟合曲线** 中按时间顺序放入四个 Y，指定组列 `Run ID` 或 `Batch`，时间点为 `60 120 240 360`。F2 分析以 `R01` 为参比，按整行重抽样计算百分位区间；Weibull 生长曲线拟合各组均值。将四个因子放入 Z 可对 F2 或曲线参数做 Curve DOE 分析，按 AICc 向前选项。只比较曲线时可不填 Z。
+- **其他示例**：片剂表的图形生成器散点图支持点选、框选和按 Ctrl 追加选择，对应数据行同步选中。生物测定表以 `log Conc` 为 X、`Toxicity` 为 Y，按 `Formulation` 分组拟合四参数 Logistic，查看平行性、比值等效区间和相对效价。稳定性表在 **退化 → 稳定性检验** 中比较独立直线、平行直线和共同直线，以及单侧置信界与规格限的交点。
+
+原始 JMP 脚本保留供对照，QingFeng 仅支持部分 JSL。`Selected` 和 `Toxicity Predictor` 在日志中只有公式、没有保存值，因此保留公式原文，列隐藏且单元格为缺失值。

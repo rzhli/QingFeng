@@ -192,6 +192,62 @@ fn real_julia_fit_model_lactate_interactions_and_saved_model() {
 }
 
 #[test]
+fn sidebar_hidden_badge_unhides_only_its_column() {
+    let (mut app, requests) = app();
+    let mut probe = Probe::new(&mut app);
+    grid_fixture(&mut app, 3, 3);
+    app.snapshot.column_options = native!({"attributes":{"Column 2":{"hidden":true,"tags":["Supplier"]},
+        "Column 3":{"tags":["Supplier"]}},"properties":{"Column 2":["notes"]}});
+    for _ in 0..4 { probe.draw(&mut app, Tab::Data, vec![]); }
+    let tags = probe.text("Tags");
+    probe.click(&mut app, Tab::Data, tags.center());
+    let supplier = probe.modal_text("Supplier (2)");
+    probe.click(&mut app, Tab::Data, supplier.center());
+    assert_eq!(app.selected_columns, HashSet::from(["Column 2".into(), "Column 3".into()]));
+    let column = probe.text("Column 2");
+    probe.click(&mut app, Tab::Data, column.right_center() + egui::vec2(10.0, 0.0));
+    let request = requests.try_recv().unwrap();
+    assert_eq!(request["columns"], native!(["Column 2"]));
+    assert_eq!(request["flag"], "hidden");
+    assert_eq!(request["enabled"], false);
+}
+
+#[test]
+fn sidebar_property_badge_opens_requested_property_and_switches_editors() {
+    let (mut app, requests) = app();
+    let mut probe = Probe::new(&mut app);
+    grid_fixture(&mut app, 2, 3);
+    app.snapshot.column_options = native!({"properties":{"Column 2":["spec_limits","notes","forced_values"]}});
+    for _ in 0..4 { probe.draw(&mut app, Tab::Data, vec![]); }
+    let column = probe.texts("Column 2").into_iter().min_by(|left, right| left.left().total_cmp(&right.left())).unwrap();
+    probe.click(&mut app, Tab::Data, column.right_center() + egui::vec2(10.0, 0.0));
+    let limits = probe.modal_text("Spec Limits");
+    let notes = probe.modal_text("Notes");
+    assert!(limits.bottom() <= notes.top() && notes.bottom() <= probe.modal_text("Forced Values").top());
+    probe.capture("column-property-menu.png");
+    let forced = probe.modal_text("Forced Values");
+    probe.click(&mut app, Tab::Data, forced.center());
+    let request = requests.try_recv().unwrap();
+    assert_eq!(request["columns"], native!(["Column 2"]));
+    app.column_dialog.as_mut().unwrap().receive(&native!({"action":"read","table_generation":app.snapshot.table_generation,
+        "columns":[{"name":"Column 2","data_type":"Numeric","modeling":"Continuous","lsl":70.0,
+            "notes":"weight","attributes":{"format":"Best 10","forced_values":[60.0,80.0]}}]}));
+    app.busy = false;
+    for _ in 0..4 { probe.draw(&mut app, Tab::Data, vec![]); }
+    probe.modal_text("60\n80");
+    let spec = probe.modal_text("Spec Limits");
+    probe.click(&mut app, Tab::Data, spec.center());
+    probe.modal_text("Lower Spec Limit");
+    probe.modal_text("70");
+    probe.modal_text("Show as Graph Reference Lines");
+    probe.modal_text("Process Importance");
+    probe.capture("column-spec-limits.png");
+    let notes = probe.modal_text("Notes");
+    probe.click(&mut app, Tab::Data, notes.center());
+    probe.modal_text("weight");
+}
+
+#[test]
 fn column_info_applies_only_changed_attributes_to_all_selected_columns() {
     let (mut app, requests) = app();
     let mut probe = Probe::new(&mut app);
@@ -4229,7 +4285,7 @@ fn control_chart_builder_drops_preview_in_its_own_window_and_only_done_launches(
     let respond = || {
         replies.send(crate::engine::Event { op: "control_chart_preview".into(), result: Ok(Reply {
             ok: true, message: String::new(), error: String::new(), snapshot: None,
-            data: Some(native!({"table_generation":11,"chart":"imr","panels":[
+            data: Some(native!({"table_generation":11,"preview_id":27,"chart":"imr","panels":[
                 {"options":{"ylabel":"Column 1"},"data":{"labels":["A","B","C"],"statistic":[2,4,3],"center":[3,3,3],"lcl":[0,0,0],"ucl":[6,6,6]}},
                 {"options":{"ylabel":"Moving Range of Column 1"},"data":{"labels":["A","B","C"],"statistic":[null,2,1],"center":[1,1,1]}}
             ]})),
@@ -4255,8 +4311,101 @@ fn control_chart_builder_drops_preview_in_its_own_window_and_only_done_launches(
     assert_eq!(launch["roles"], phased["roles"]);
     assert_eq!(launch["options"], phased["options"]);
     assert_eq!(launch["display"]["connect_line"], false);
+    assert_eq!(launch["display"]["secondary"]["connect_line"], true);
     assert!(app.control_builder.is_none());
+    assert_eq!(launch["preview_id"], 27);
+    let mut snapshot = app.snapshot.clone();
+    snapshot.report = Report { ok: true, platform: "ControlChart".into(), title: "Control Chart".into(), ..Default::default() };
+    snapshot.plot_paths = vec![String::new(); 2];
+    replies.send(crate::engine::Event { op: "launch".into(), result: Ok(Reply {
+        ok: true, message: String::new(), error: String::new(), snapshot: Some(snapshot),
+        data: Some(native!({"reuse_preview": true})),
+    }) }).unwrap();
+    app.receive(&probe.ctx);
+    assert!(app.report_open && app.control_report.is_some() && app.pending_control.is_none());
+    probe.size = [1409, 800];
+    for _ in 0..4 { probe.draw(&mut app, Tab::Report, vec![]); }
+    assert!(probe.texts("Done").is_empty() && probe.texts("Phase: Column 2").is_empty());
+    let heading = probe.text("Individual & Moving Range chart of Column 1");
+    let start = egui::pos2(probe.text("A").center().x, heading.bottom() + 80.0);
+    probe.drag(&mut app, Tab::Report, start, start + egui::vec2(40.0, 0.0));
+    assert!(probe.text("A").center().x > start.x + 5.0);
+    let spacing = probe.text("B").center().x - probe.text("A").center().x;
+    probe.draw(&mut app, Tab::Report, vec![egui::Event::PointerMoved(start), egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 40.0), modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(probe.text("B").center().x - probe.text("A").center().x > spacing);
+    probe.right_click(&mut app, Tab::Report, start);
+    probe.text("Copy Graph");
+    for label in ["Limits", "Sigma"] {
+        let pointer = probe.text(label).center();
+        for _ in 0..4 { probe.draw(&mut app, Tab::Report, vec![egui::Event::PointerMoved(pointer)]); }
+    }
+    probe.text("Moving Range");
+    probe.text("Levey Jennings");
+    probe.capture("control-report-sigma.png");
     assert!(requests.try_recv().is_err());
+    let median = probe.text("Median Moving Range").center();
+    probe.click(&mut app, Tab::Report, median);
+    let update = requests.try_recv().unwrap();
+    assert_eq!(update["op"], "launch");
+    assert_eq!(update["preview_id"], 0);
+    assert_eq!(update["options"]["median_moving_range"], true);
+    assert!(requests.try_recv().is_err());
+    replies.send(crate::engine::Event { op: "launch".into(), result: Err("failed to update".into()) }).unwrap();
+    app.receive(&probe.ctx);
+    assert!(app.control_report.is_some() && app.control_builder.is_some() && app.pending_control.is_none());
+}
+
+#[test]
+fn control_builder_places_live_summary_beside_the_chart() {
+    let (engine, requests, replies) = Engine::mock();
+    let mut app = Workbench::new(engine, false);
+    requests.try_recv().unwrap();
+    app.ready = true;
+    app.busy = false;
+    grid_fixture(&mut app, 1, 4);
+    app.snapshot.columns[0].kind = "continuous".into();
+    let mut probe = Probe::new(&mut app);
+    probe.size = [1549, 768];
+    app.open_control_builder(BTreeMap::from([("y".into(), vec!["Column 1".into()])]));
+    probe.draw_control_builder(&mut app, vec![]);
+    let request = requests.try_recv().unwrap();
+    assert_eq!(request["op"], "control_chart_preview");
+    let summary = native!([
+        {"id":0,"depth":0,"kind":"outline","text":"Column 1 Limit Summaries"},
+        {"id":1,"depth":1,"kind":"table","columns":["Points plotted","LCL","Avg","UCL"],
+            "rows":[["Individual","0","3","6"],["Moving Range","0","1","3"]],"meta":{"presentation":"control_summary"}},
+        {"id":2,"depth":1,"kind":"outline","text":"Process Capability Analysis","meta":{"layout":"capability"}},
+        {"id":3,"depth":2,"kind":"outline","text":"Histogram"},
+        {"id":4,"depth":3,"kind":"plot","meta":{"column":"Column 1","within_sigma":1.0,"overall_sigma":1.2,"lsl":2.0,
+            "control_histogram":{"low":2,"width":1,"counts":[1,2,1],"mean":3}}},
+        {"id":5,"depth":2,"kind":"outline","text":"Process Summary"},
+        {"id":6,"depth":3,"kind":"table","columns":["Statistic","Value"],"rows":[["N","4"]],"meta":{"presentation":"control_summary"}},
+        {"id":7,"depth":2,"kind":"outline","text":"Within Sigma Capability"},
+        {"id":8,"depth":2,"kind":"outline","text":"Overall Sigma Capability"},
+        {"id":9,"depth":2,"kind":"outline","text":"Nonconformance"}
+    ]);
+    let data = native!({"table_generation":app.snapshot.table_generation,"chart":"imr","panels":[
+        {"options":{"ylabel":"Column 1"},"data":{"labels":["1","2","3","4"],"statistic":[2,3,4,3]},"summary":summary},
+        {"options":{"ylabel":"Moving Range of Column 1"},"data":{"labels":["1","2","3","4"],"statistic":[null,1,1,1]}}
+    ]});
+    replies.send(crate::engine::Event { op: "control_chart_preview".into(), result: Ok(Reply {
+        ok: true, message: String::new(), error: String::new(), snapshot: None, data: Some(data),
+    }) }).unwrap();
+    app.receive(&probe.ctx);
+    for _ in 0..4 { probe.draw_control_builder(&mut app, vec![]); }
+    assert!(probe.text("Column 1 Limit Summaries").left() > probe.text("Phase").right());
+    assert!(probe.text("Histogram").right() < probe.text("Process Summary").left());
+    assert!(probe.text("Within Sigma Capability").right() < probe.text("Overall Sigma Capability").left());
+    probe.text("Nonconformance");
+    probe.text("Density");
+    assert!(!app.report_open && requests.try_recv().is_err());
+    probe.capture("control-builder-live-summary.png");
+    probe.size = [920, 850];
+    for _ in 0..4 { probe.draw_control_builder(&mut app, vec![]); }
+    assert!(probe.text("Column 1 Limit Summaries").top() > probe.text("Subgroup").bottom());
+    assert!(!app.report_open && requests.try_recv().is_err());
 }
 
 #[test]

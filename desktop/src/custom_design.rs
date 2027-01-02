@@ -15,7 +15,9 @@ struct Response {
     name: String,
     goal: String,
     lower: String,
+    middle: String,
     upper: String,
+    desirability: [String; 3],
     importance: String,
     detection_lower: String,
     detection_upper: String,
@@ -27,7 +29,9 @@ impl Response {
             name,
             goal: goal.into(),
             lower: String::new(),
+            middle: String::new(),
             upper: String::new(),
+            desirability: Default::default(),
             importance: String::new(),
             detection_lower: String::new(),
             detection_upper: String::new(),
@@ -35,8 +39,32 @@ impl Response {
         }
     }
     fn value(&self) -> Value {
-        native!({"name":self.name,"goal":self.goal,"lower":self.lower,"upper":self.upper,"importance":self.importance,
-            "detection_lower":self.detection_lower,"detection_upper":self.detection_upper,"units":self.units})
+        let mut response = native!({"name":self.name,"goal":self.goal,"lower":self.lower,"upper":self.upper,"importance":self.importance,
+            "detection_lower":self.detection_lower,"detection_upper":self.detection_upper,"units":self.units});
+        if self.goal == "match_target" {
+            for (key, value) in [("middle", &self.middle), ("low_d", &self.desirability[0]),
+                                 ("mid_d", &self.desirability[1]), ("high_d", &self.desirability[2])] {
+                if !value.trim().is_empty() { response[key] = native!(value); }
+            }
+        }
+        response
+    }
+    fn target_ui(&mut self, ui: &mut Ui) {
+        ui.menu_button(t("Target…", "目标值…"), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(t("Target value", "目标值"));
+                ui.add(egui::TextEdit::singleline(&mut self.middle).desired_width(100.0)
+                    .hint_text(t("Midpoint", "上下限中点")));
+            });
+            ui.label(t("Desirability (0–1)", "意愿值（0–1）"));
+            for ((label, default), value) in [(t("Lower", "下限"), "0.0183"), (t("Target", "目标"), "0.9819"),
+                (t("Upper", "上限"), "0.0183")].into_iter().zip(&mut self.desirability) {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    ui.add(egui::TextEdit::singleline(value).desired_width(100.0).hint_text(default));
+                });
+            }
+        });
     }
 }
 #[derive(Clone)]
@@ -163,6 +191,8 @@ pub struct CustomDesign {
     order: String,
     save_x: bool,
     include_order: bool,
+    subsamples: usize,
+    reference_runs: usize,
     simulate_responses: bool,
     simulation_coefficients: Vec<String>,
     simulation_rmse: String,
@@ -218,6 +248,8 @@ impl Default for CustomDesign {
             order: "randomize".into(),
             save_x: false,
             include_order: false,
+            subsamples: 1,
+            reference_runs: 0,
             simulate_responses: false,
             simulation_coefficients: vec![],
             simulation_rmse: "1".into(),
@@ -314,7 +346,7 @@ impl CustomDesign {
     }
     pub fn screening_definition(&mut self, ui: &mut Ui) {
         section(ui, "responses", t("Responses", "响应"), true, |ui| {
-            self.responses_ui(ui)
+            self.responses_ui(ui, false)
         });
         section(ui, "factors", t("Factors", "因子"), true, |ui| {
             egui::ScrollArea::vertical()
@@ -495,7 +527,7 @@ impl CustomDesign {
             ui.set_min_width(760.0);
             ui.add_enabled_ui(!busy,|ui| {
                 section(ui,"responses",t("Responses","响应"),true,|ui| {
-                    ui.add_enabled_ui(self.stage==0,|ui|self.responses_ui(ui));
+                    ui.add_enabled_ui(self.stage==0,|ui|self.responses_ui(ui, true));
                 });
                 section(ui,"factors",t("Factors","因子"),true,|ui| {
                     ui.add_enabled_ui(self.stage==0,|ui|self.factors_ui(ui));
@@ -657,7 +689,18 @@ impl CustomDesign {
                             section(ui,"output",t("Output Options","输出选项"),true,|ui| {
                                 ui.checkbox(&mut self.save_x,t("Save X Matrix","保存 X 矩阵"));
                                 ui.checkbox(&mut self.include_order,t("Include Run Order Column","包含试验顺序列"));
-                                ui.add_enabled_ui(!self.responses.is_empty(),|ui|ui.checkbox(&mut self.simulate_responses,t("Simulate Responses","模拟响应")));
+                                ui.horizontal(|ui| {
+                                    ui.label(t("Samples per run", "每次试验的取样数"));
+                                    ui.add(egui::DragValue::new(&mut self.subsamples).range(1..=1000));
+                                    ui.label(t("Reference runs", "参比试验数"));
+                                    ui.add(egui::DragValue::new(&mut self.reference_runs).range(0..=100));
+                                });
+                                let sampled = self.subsamples > 1 || self.reference_runs > 0;
+                                if sampled {
+                                    self.simulate_responses = false;
+                                    ui.weak(t("Samples share a run ID. Reference rows have no factor settings. Enter measured responses after making the table.", "同次试验的样本共享试验编号。参比行没有因子设置，制表后请填入实测响应。"));
+                                }
+                                ui.add_enabled_ui(!sampled && !self.responses.is_empty(),|ui|ui.checkbox(&mut self.simulate_responses,t("Simulate Responses","模拟响应")));
                                 if self.simulate_responses {
                                     options::simulation_ui(ui,preview,&mut self.simulation_coefficients,&mut self.simulation_rmse,&mut self.simulation_seed,&mut self.simulation_distribution,&mut self.simulation_trials);
                                 }
@@ -665,7 +708,7 @@ impl CustomDesign {
                                     let orders=[("randomize",t("Randomize","随机")),("sort_left_to_right",t("Sort Left to Right","从左到右排序")),("sort_right_to_left",t("Sort Right to Left","从右到左排序")),("keep_the_same",t("Keep the Same","保持原样"))];
                                     egui::ComboBox::from_id_salt("run_order").selected_text(orders.iter().find(|(key,_)|*key==self.order).unwrap().1).show_ui(ui,|ui| {for (key,label) in orders {ui.selectable_value(&mut self.order,key.into(),label);}});
                                 });
-                                if ui.button(t("Make Table","制表")).clicked() {action=Some(native!({"op":"custom_design_table","preview_id":preview["preview_id"],"run_order":self.order,"save_x":self.save_x,"include_order":self.include_order,"simulate_responses":self.simulate_responses,"simulation_coefficients":self.simulation_coefficients,"simulation_rmse":self.simulation_rmse,"simulation_seed":self.simulation_seed,"simulation_distribution":self.simulation_distribution,"simulation_trials":self.simulation_trials}));}
+                                if ui.button(t("Make Table","制表")).clicked() {action=Some(native!({"op":"custom_design_table","preview_id":preview["preview_id"],"run_order":self.order,"save_x":self.save_x,"include_order":self.include_order,"samples_per_run":self.subsamples,"reference_runs":self.reference_runs,"simulate_responses":self.simulate_responses,"simulation_coefficients":self.simulation_coefficients,"simulation_rmse":self.simulation_rmse,"simulation_seed":self.simulation_seed,"simulation_distribution":self.simulation_distribution,"simulation_trials":self.simulation_trials}));}
                             });
                         }
                         if ui.button(t("Back","后退")).clicked() {self.stage=1;self.preview=None;self.profile_values.clear();}
@@ -675,7 +718,7 @@ impl CustomDesign {
         });
         action
     }
-    fn responses_ui(&mut self, ui: &mut Ui) {
+    fn responses_ui(&mut self, ui: &mut Ui, edit_targets: bool) {
         ui.horizontal(|ui| {
             ui.menu_button(t("Add Response", "添加响应"), |ui| {
                 for goal in ["maximize", "minimize", "match_target", "none"] {
@@ -751,14 +794,17 @@ impl CustomDesign {
                             }
                         }
                         field(ui, &mut r.name, 115.0);
-                        egui::ComboBox::from_id_salt(("goal", i))
-                            .width(105.0)
-                            .selected_text(goal_label(&r.goal))
-                            .show_ui(ui, |ui| {
-                                for key in ["maximize", "minimize", "match_target", "none"] {
-                                    ui.selectable_value(&mut r.goal, key.into(), goal_label(key));
-                                }
-                            });
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt(("goal", i))
+                                .width(105.0)
+                                .selected_text(goal_label(&r.goal))
+                                .show_ui(ui, |ui| {
+                                    for key in ["maximize", "minimize", "match_target", "none"] {
+                                        ui.selectable_value(&mut r.goal, key.into(), goal_label(key));
+                                    }
+                                });
+                            if edit_targets && r.goal == "match_target" { r.target_ui(ui); }
+                        });
                         for value in [
                             &mut r.lower,
                             &mut r.upper,
@@ -1002,6 +1048,22 @@ fn term_label(factors: &[Factor], term: &[u8]) -> String {
     }
 }
 
+pub(crate) fn mixture_process_terms(components: &[bool]) -> Vec<Vec<usize>> {
+    let (mixture, process): (Vec<_>, Vec<_>) = (0..components.len()).partition(|&index| components[index]);
+    let mut terms: Vec<_> = mixture.iter().map(|&index| vec![index]).collect();
+    for component in mixture {
+        for &factor in &process {
+            terms.push(vec![component, factor]);
+        }
+    }
+    for (position, &left) in process.iter().enumerate() {
+        for &right in &process[position + 1..] {
+            terms.push(vec![left, right]);
+        }
+    }
+    terms
+}
+
 fn terms_ui(
     ui: &mut Ui,
     factors: &[Factor],
@@ -1034,6 +1096,27 @@ fn terms_ui(
             }
         }
         ui.menu_button(t("Interactions", "交互作用"), |ui| {
+            if !alias && has_mixture && factors.iter().all(|factor| matches!(factor.kind.as_str(), "mixture" | "continuous")) {
+                let components: Vec<_> = factors.iter().map(|factor| factor.kind == "mixture").collect();
+                let model = mixture_process_terms(&components);
+                if ui.add_enabled(model.len() <= 100 && components.iter().filter(|&&mix| mix).count() >= 2,
+                    egui::Button::new(t("Replace model: Mixture × Process", "替换模型：混料 × 工艺")))
+                    .on_hover_text(t("Mixture main effects, mixture × process and pairwise process interactions, without intercept.",
+                                     "混料主效应、混料与工艺交互项、工艺两两交互项，不含截距。"))
+                    .clicked() {
+                    *terms = model.into_iter().map(|indices| {
+                        let mut powers = vec![0; factors.len()];
+                        for index in indices { powers[index] = 1; }
+                        powers
+                    }).collect();
+                    if let Some(flags) = estimability.as_deref_mut() {
+                        *flags = vec!["necessary".into(); terms.len()];
+                    }
+                    selected.clear();
+                    changed = true;
+                    ui.close();
+                }
+            }
             for (order, label) in [
                 (2, t("2nd", "二阶")),
                 (3, t("3rd", "三阶")),

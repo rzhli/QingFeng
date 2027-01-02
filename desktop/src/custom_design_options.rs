@@ -119,7 +119,9 @@ impl CustomDesign {
             };
             let mut response = Response::new(name.into(), r["goal"].as_str().unwrap_or("maximize"));
             response.lower = text_value(&r["lower"], "");
+            response.middle = text_value(&r["middle"], "");
             response.upper = text_value(&r["upper"], "");
+            response.desirability = ["low_d", "mid_d", "high_d"].map(|key| text_value(&r[key], ""));
             response.importance = text_value(&r["importance"], "");
             response.detection_lower = text_value(&r["detection_lower"], "");
             response.detection_upper = text_value(&r["detection_upper"], "");
@@ -230,6 +232,8 @@ impl CustomDesign {
         }
         restored.save_x = output["save_x"].as_bool().unwrap_or(false);
         restored.include_order = output["include_order"].as_bool().unwrap_or(false);
+        restored.subsamples = output["samples_per_run"].as_u64().unwrap_or(1) as usize;
+        restored.reference_runs = output["reference_runs"].as_u64().unwrap_or(0) as usize;
         restored.simulate_responses = output["simulate_responses"].as_bool().unwrap_or(false);
         restored.simulation_coefficients = strings(&output["simulation_coefficients"]);
         restored.simulation_rmse = text_value(&output["simulation_rmse"], "1");
@@ -733,6 +737,22 @@ pub(super) fn alias_matrix_ui(ui: &mut Ui, data: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixture_process_terms_follow_factor_roles_not_names_or_positions() {
+        assert_eq!(mixture_process_terms(&[false, true, false, true]), vec![
+            vec![1], vec![3], vec![1, 0], vec![1, 2], vec![3, 0], vec![3, 2], vec![0, 2],
+        ]);
+        let data = native!({"definition":{"factors":[{"name":"Heat","kind":"continuous"}],"runs":4,
+            "responses":[{"name":"Strength","goal":"match_target","lower":1,"middle":2,"upper":4,"mid_d":1}]},
+            "output":{"samples_per_run":3,"reference_runs":2},"specification":{"minimum_runs":2,"recommended_runs":4}});
+        let mut design = CustomDesign::default();
+        assert!(design.restore(&data));
+        assert_eq!((design.subsamples, design.reference_runs), (3, 2));
+        let request = design.request("custom_design_preview");
+        assert_eq!(request["responses"][0]["middle"], "2");
+        assert_eq!(request["responses"][0]["mid_d"], "1");
+    }
 
     #[test]
     fn changing_factors_keeps_meaning_of_terms_and_invalidates_old_constraints() {

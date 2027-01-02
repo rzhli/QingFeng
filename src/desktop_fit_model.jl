@@ -52,6 +52,13 @@ function _desktop_fit_report_setup(request)
     response in ys || throw(ArgumentError("The response is no longer in the current report."))
     input = get(get(report.input,:response_models,Dict()),response,report.input)
     parsed = QFStats.parse_effect.(input[:effects])
+    settings = get(input, :options, Dict{Symbol,Any}())
+    if haskey(settings, :random_effect)
+        return Dict("y" => String.(input[:Y]), "effects" => [String.(effect.terms) for effect in parsed],
+            "effect_attributes" => [String.(effect.attributes) for effect in parsed], "by" => String[],
+            "random_effect" => string(settings[:random_effect]), "unbounded" => get(settings, :unbounded, true),
+            "no_intercept" => get(settings, :no_intercept, false), "level" => input[:level])
+    end
     any(e->!isempty(e.nest) || any(a->a != :rs,e.attributes),parsed) &&
         throw(ArgumentError("This model uses effect attributes not supported in this launcher."))
     opts = get(input,:options,Dict{Symbol,Any}())
@@ -119,6 +126,15 @@ function _desktop_fit_model_script(setup)
     colref(name) = ":" * script_string(name) * "n"
     personality = get(setup, "personality", "standard_least_squares")
     pname = get(QFPlatforms._PERSONALITIES, Symbol(personality), "Standard Least Squares")
+    if haskey(setup, "random_effect")
+        effects = [join(colref.(terms), " * ") * ("mixture" in setup["effect_attributes"][index] ? " & Mixture" : "")
+                   for (index, terms) in enumerate(setup["effects"])]
+        parts = ["Y( " * join(colref.(setup["y"]), ", ") * " )", "Effects( " * join(effects, ", ") * " )",
+                 "Random Effects( $(colref(setup["random_effect"])) )", "Method( \"REML\" )",
+                 "No Intercept( $(Int(setup["no_intercept"])) )", "NoBounds( $(Int(setup["unbounded"])) )",
+                 "Set Alpha Level( $(1 - setup["level"]) )", "Run"]
+        return "Fit Model( " * join(parts, ", ") * " );"
+    end
     parts = ["Y( " * join(colref.(setup["y"]),", ") * " )",
         "Effects( " * join([join(colref.(terms)," * ") *
             ("rs" in get(setup,"effect_attributes",[String[] for _ in setup["effects"]])[i] ? " & RS" : "")
@@ -167,6 +183,8 @@ function _desktop_active_sls_fits(table::DataTable)
     report !== nothing && report.platform === :FitModel &&
         get(report.input, :personality, nothing) === :standard_least_squares ||
         throw(ArgumentError("The current report is not a Standard Least Squares fit."))
+    haskey(get(report.input, :options, Dict()), :random_effect) &&
+        throw(ArgumentError("Use the prediction profiler in the REML report instead of a fixed-effects refit."))
     ys = Symbol.(report.input[:Y])
     fits = QFStats.FitModelResult[]
     for y in ys
@@ -1055,7 +1073,7 @@ function _desktop_fit_model(request, operation)
         setup["table_generation"] = generation
         setup["save_setup"] = false
         result = _desktop_fit_model(setup,"fit_model_run")
-        if length(previous.input[:Y])>1
+        if length(previous.input[:Y])>1 && !haskey(setup, "random_effect")
             LAST_REPORT[] = _desktop_merge_fit_response(previous,LAST_REPORT[],only(setup["y"]))
         end
         return result
@@ -1068,12 +1086,13 @@ function _desktop_fit_model(request, operation)
                           reduce(vcat, recalled["effects"]; init = String[]))
             censor_name = get(recalled, "censor", "")
             isempty(censor_name) || push!(needed, censor_name)
+            haskey(recalled, "random_effect") && push!(needed, recalled["random_effect"])
             all(name -> has_column(table, name), needed) || (recalled = nothing)
         end
         return Dict("table_generation"=>generation,
             "columns"=>[Dict("name"=>c.name, "continuous"=>c.data_type === :Numeric && c.modeling_type === :Continuous,
                 "numeric"=>c.data_type === :Numeric,
-                "formula"=>has_property(c,Formula))
+                "formula"=>has_property(c,Formula), "mixture"=>QFStats._mixture_column(table, c.name))
                 for c in table.columns if !get(get(get(table.metadata,"desktop_columns",Dict()),c.name,Dict()),"excluded",false)],
             "locked"=>get(table.metadata,"locked",false),
             "recall_setup"=>recalled,
@@ -1084,10 +1103,17 @@ function _desktop_fit_model(request, operation)
     haskey(_DESKTOP_FIT_PERSONALITIES, personality_str) ||
         throw(ArgumentError("Unsupported Fit Model personality '$personality_str'."))
     personality = _DESKTOP_FIT_PERSONALITIES[personality_str]
+    random_effect = strip(_desktop_string(request, "random_effect"; default = "", empty = true))
     ys = _desktop_names(request,"y")
     isempty(ys) && throw(ArgumentError("Choose at least one response column."))
     by = _desktop_names(request,"by";default=String[])
     freq = _desktop_names(request,"freq";default=String[])
+    if !isempty(random_effect)
+        personality === :standard_least_squares && isempty(by) && isempty(freq) ||
+            throw(ArgumentError("Use Standard Least Squares without By or Freq for a random intercept."))
+        column(table, random_effect)
+        random_effect in ys && throw(ArgumentError("The random effect cannot also be a response."))
+    end
     length(freq) <= 1 || throw(ArgumentError("Fit Model accepts at most one Freq column."))
     censor = strip(_desktop_string(request,"censor";default="",empty=true))
     foreach(name->column(table,name),vcat(ys,by,freq))
@@ -1133,7 +1159,9 @@ function _desktop_fit_model(request, operation)
         end
         sort!(terms;by=name->order[name])
         attrs = rawattrs[index]
-        attrs isa AbstractVector && all(==("rs"),attrs) || throw(ArgumentError("Only response-surface attributes are supported."))
+        attrs isa AbstractVector && all(attr -> attr == "rs" || (!isempty(random_effect) && attr == "mixture"), attrs) ||
+            throw(ArgumentError("Unsupported effect attributes for this model."))
+        random_effect in terms && throw(ArgumentError("The random grouping variable cannot also be a fixed effect."))
         if !(terms in effects)
             push!(effects,terms); push!(attributes,String.(unique(attrs)))
         end
@@ -1151,13 +1179,20 @@ function _desktop_fit_model(request, operation)
         throw(ArgumentError("The data table is locked. Turn off Save Setup to analyze it."))
     # Always quote column names, including names containing *, [, commas or quotes.
     strings = [join([":" * script_string(name) * "n" for name in terms]," * ") *
-        ("rs" in attributes[i] ? " & RS" : "") for (i,terms) in enumerate(effects)]
+        ("rs" in attributes[i] ? " & RS" : "mixture" in attributes[i] ? " & Mixture" : "") for (i,terms) in enumerate(effects)]
     language = _desktop_string(request,"language";default="en")
     language in ("en","zh-CN") || throw(ArgumentError("Unsupported report language."))
     options = Dict{Symbol,Any}(:center_polynomials=>center,:confidence_intervals=>intervals,:language=>language)
     setup = Dict{String,Any}("y"=>ys,"by"=>by,"effects"=>effects,"center_polynomials"=>center,
         "press"=>press,"confidence_intervals"=>intervals,"level"=>level,"effect_attributes"=>attributes)
     if personality === :standard_least_squares
+        if !isempty(random_effect)
+            setup["random_effect"] = String(random_effect)
+            options[:random_effect] = Symbol(random_effect)
+            for (key, default) in (("no_intercept", false), ("unbounded", true))
+                setup[key] = options[Symbol(key)] = _desktop_boolean(request, key; default)
+            end
+        end
         options[:press] = press
         emphasis = lowercase(strip(_desktop_string(request, "emphasis"; default = "effect_leverage")))
         emphasis in ("effect_leverage", "effect_screening", "minimal_report") ||

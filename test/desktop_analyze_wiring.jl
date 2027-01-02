@@ -149,20 +149,90 @@
         multiple = QingFeng.desktop_dispatch(merge(request,
             Dict("roles" => Dict("y" => ["Before", "After"], "by" => ["Phase"]))))["data"]["panels"]
         @test length(multiple) == 8 && multiple[1]["group"] != multiple[5]["group"]
+        mixed = QingFeng.desktop_dispatch(merge(request, Dict("roles" => Dict("y" => ["Before", "Proc"], "by" => ["Phase"]))))
+        @test mixed["ok"]
+        panels = mixed["data"]["panels"]
+        @test findall(panel -> haskey(panel, "summary"), panels) == [3, 7]
+        for index in (3, 7)
+            nodes = panels[index]["summary"]
+            @test first(nodes)["text"] == "Proc Limit Summaries"
+            @test count(node -> get(get(node, "meta", Dict()), "presentation", "") == "capability_indices", nodes) == 2
+            histogram = only(node["meta"] for node in nodes if get(node, "plotKind", "") == "capability_histogram")
+            @test sum(histogram["control_histogram"]["counts"]) == 5
+        end
         for invalid in (Dict("table_generation" => generation + 1), Dict("roles" => Dict("y" => ["Cat"])),
                         Dict("platform" => "Distribution"), Dict("options" => Dict("k" => "-1")))
             @test !QingFeng.desktop_dispatch(merge(request, invalid))["ok"]
         end
         @test QingFeng.LAST_REPORT[] === previous
         @test isempty(QingFeng.SESSION[].script)
+        ready = QingFeng.desktop_dispatch(request)["data"]
+        prepared = QingFeng._DESKTOP_CONTROL_PREVIEW[].report
         completed = QingFeng.desktop_dispatch(merge(request, Dict{String,Any}("op" => "launch",
-            "display" => Dict("connect_line" => false, "show_points" => true))))
+            "preview_id" => ready["preview_id"],
+            "display" => Dict{String,Any}("connect_line" => false, "show_points" => true, "zones" => true,
+                "secondary" => Dict("show_points" => false, "show_upper" => false, "connect_line" => true)))))
         @test completed["ok"]
+        @test completed["data"]["reuse_preview"]
+        @test !haskey(completed["data"], "panels")
+        @test QingFeng._DESKTOP_CONTROL_PREVIEW[] === nothing
+        @test QingFeng.LAST_REPORT[] === prepared
+        @test completed["snapshot"]["plot_paths"] == ["", ""]
+        @test isempty(completed["snapshot"]["plot_error"])
         @test length(QingFeng.SESSION[].script) == 1
         published = QingFeng.LAST_REPORT[].root.children[1].children[1].spec
         @test !published.options["connect_line"] && published.options["show_points"]
+        @test published.options["zones"]
+        secondary = QingFeng.LAST_REPORT[].root.children[2].children[1].spec
+        @test secondary.options["connect_line"] && !secondary.options["show_points"] && !secondary.options["show_upper"]
         @test published.data["statistic"] == individual["data"]["statistic"]
         QingFeng.desktop_dispatch(Dict("op" => "refresh", "limit" => 100))
+    end
+
+    @testset "Interactive control reports invalidate estimates and defer images until export" begin
+        table = deepcopy(dt)
+        table.row_states.excluded[2] = true
+        QingFeng.SESSION[] = Session(table, "ControlReport", String[])
+        QingFeng._desktop_clear_report!()
+        generation = QingFeng.desktop_dispatch(Dict("op" => "refresh"))["snapshot"]["table_generation"]
+        request = Dict{String,Any}("op" => "control_chart_preview", "platform" => "ControlChart",
+            "table_generation" => generation, "roles" => Dict("y" => ["Proc"]))
+        ready = QingFeng.desktop_dispatch(request)["data"]
+        finish = merge(request, Dict{String,Any}("op" => "launch", "preview_id" => ready["preview_id"]))
+        changed = QingFeng.desktop_dispatch(merge(finish, Dict("options" => Dict("levey_jennings_sigma" => true))))
+        @test changed["ok"] && !get(changed["data"], "reuse_preview", false)
+        @test changed["data"]["chart"] == "imr"
+        @test length(changed["data"]["panels"]) == 2
+        @test changed["snapshot"]["plot_paths"] == ["", "", ""]
+        primary = first(changed["data"]["panels"])
+        @test occursin("Levey Jennings", primary["options"]["sigma_source"])
+        replay = only(run_script(only(QingFeng.LAST_REPORT[].script); table))
+        @test first(QingFeng._desktop_control_preview(replay)["panels"])["data"]["sigma"] ≈ primary["data"]["sigma"]
+        ready = QingFeng.desktop_dispatch(request)["data"]
+        finish["preview_id"] = ready["preview_id"]
+        edit = QingFeng.desktop_dispatch(Dict{String,Any}("op" => "set_cell", "column" => "Proc", "row" => 1, "value" => "9.7"))
+        @test edit["ok"] && QingFeng._DESKTOP_CONTROL_PREVIEW[] === nothing
+        refreshed = QingFeng.desktop_dispatch(finish)
+        @test refreshed["ok"] && refreshed["data"]["panels"][1]["data"]["statistic"][1] == 9.7
+        @test refreshed["snapshot"]["report"]["nplots"] == 3
+        @test all(isempty, refreshed["snapshot"]["plot_paths"])
+        choose = Dict{String,Any}("op" => "select_row_range", "table_generation" => generation,
+            "control_response" => "Proc", "control_sample" => 2)
+        @test QingFeng.desktop_dispatch(choose)["ok"]
+        @test findall(table.row_states.selected) == [3]
+        @test !QingFeng.desktop_dispatch(merge(choose, Dict("control_sample" => 10)))["ok"]
+        mktempdir() do directory
+            path = joinpath(directory, "control.html")
+            saved = QingFeng.desktop_dispatch(Dict{String,Any}("op" => "publish_to_file", "path" => path,
+                "control_display" => Dict{String,Any}("show_center" => false, "extra_limit" => 10.1,
+                    "secondary" => Dict("show_center" => true))))
+            @test saved["ok"] && saved["data"]["plots"] == 3
+            @test length(findall("data:image/png;base64,", read(path, String))) == 3
+            graphs = QingFeng._desktop_control_preview(QingFeng.LAST_REPORT[])["panels"]
+            @test !graphs[1]["options"]["show_center"] && graphs[2]["options"]["show_center"]
+            @test graphs[1]["options"]["extra_limit"] == 10.1
+        end
+        QingFeng._desktop_clear_report!()
     end
 
     @testset "Standalone OC Curves via desktop_dispatch" begin

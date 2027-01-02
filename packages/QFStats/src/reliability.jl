@@ -3820,6 +3820,10 @@ Base.@kwdef struct StabilityTest
     batch::String
     alpha::Float64
     confidence::Float64
+    comparisons::Vector{NamedTuple} = NamedTuple[]
+    bands::Vector{NamedTuple} = NamedTuple[]
+    recommended::String = ""
+    joint_test::Union{Nothing,EffectTest} = nothing
 end
 
 """
@@ -4002,7 +4006,7 @@ function degradation(dt::DataTable, y, time; label, upper_spec = nothing, lower_
                      intercept::Symbol = :different, slope::Symbol = :different,
                      interval::Symbol = :none, alpha::Real = 0.05, pooled::Bool = false,
                      application::Symbol = :repeated_measures, stability_alpha::Real = 0.25,
-                     confidence::Real = 0.95)
+                     confidence::Real = 0.95, display_model::Symbol = :auto)
     yname = Symbol(y); tname = Symbol(time); lname = Symbol(label)
     for c in (yname, tname, lname)
         has_column(dt, c) || throw(ArgumentError("Unknown column $c."))
@@ -4022,6 +4026,7 @@ function degradation(dt::DataTable, y, time; label, upper_spec = nothing, lower_
     warnings = String[]
     ys = Float64[]; ts = Float64[]; labs = String[]; rows = Int[]
     for i in 1:QFData.n_rows(dt)
+        dt.row_states.excluded[i] && continue
         yv = _num_or_nothing(column(dt, yname).data[i])
         tv = _num_or_nothing(column(dt, tname).data[i])
         lv = column(dt, lname).data[i]
@@ -4036,10 +4041,19 @@ function degradation(dt::DataTable, y, time; label, upper_spec = nothing, lower_
     tt = Float64[Float64(gt(v)) for v in ts]
     (all(isfinite, yt) && all(isfinite, tt)) || throw(ArgumentError(
         "Scale expression returns missing value for the current range."))
-    fit = _deg_fit(yt, tt, unit, k, intercept, slope, pooled)
     ul = upper_spec === nothing ? NaN : Float64(upper_spec)
     ll = lower_spec === nothing ? NaN : Float64(lower_spec)
     ct = censoring_time === nothing ? NaN : Float64(censoring_time)
+    isfinite(ul) && isfinite(ll) && ll >= ul && throw(ArgumentError("Lower spec must be below upper spec."))
+    stab = nothing
+    if application === :stability
+        fit, stab = _stability_models(yt, tt, ts, unit, units, pooled, stability_alpha, confidence,
+                                      ll, ul, ct, gt, gyinv, time_scale, display_model)
+        intercept = stab.n_intercepts == 1 ? :common : :different
+        slope = stab.n_slopes == 1 ? :common : :different
+    else
+        fit = _deg_fit(yt, tt, unit, k, intercept, slope, pooled)
+    end
     needpos = time_scale in (:log, :reciprocal)
     tmax_all = maximum(ts)
     paths = DegradationPath[]
@@ -4087,56 +4101,6 @@ function degradation(dt::DataTable, y, time; label, upper_spec = nothing, lower_
                                      sigma = fit.sigma[j], crossing = cross, crossing_lower = clo,
                                      crossing_upper = chi, censored = censored, limit = lim))
     end
-    stab = nothing
-    if application === :stability
-        0 < stability_alpha < 1 || throw(ArgumentError("stability_alpha must lie in (0, 1)."))
-        0 < confidence < 1 || throw(ArgumentError("confidence must lie in (0, 1)."))
-        k >= 2 || throw(ArgumentError("The stability test needs at least two batches."))
-        fa = _deg_fit(yt, tt, unit, k, :different, :different, true)
-        fb = _deg_fit(yt, tt, unit, k, :different, :common, true)
-        fc = _deg_fit(yt, tt, unit, k, :common, :common, true)
-        dfs = fa.nparm - fb.nparm
-        fs = (dfs > 0 && fa.pooled_df > 0) ? ((fb.sse - fa.sse) / dfs) / (fa.sse / fa.pooled_df) : NaN
-        ps = isnan(fs) ? NaN : Distributions.ccdf(Distributions.FDist(dfs, fa.pooled_df), max(fs, 0.0))
-        slope_test = EffectTest(source = "Slopes", nparm = dfs, df = dfs, ss = fb.sse - fa.sse, f = fs, p = ps)
-        intercept_test = nothing
-        if isfinite(ps) && ps < stability_alpha
-            sel = fa; ni = k; ns = k; mname = "Different intercepts, different slopes"
-        else
-            dfi = fb.nparm - fc.nparm
-            fi = (dfi > 0 && fb.pooled_df > 0) ? ((fc.sse - fb.sse) / dfi) / (fb.sse / fb.pooled_df) : NaN
-            pi_ = isnan(fi) ? NaN : Distributions.ccdf(Distributions.FDist(dfi, fb.pooled_df), max(fi, 0.0))
-            intercept_test = EffectTest(source = "Intercepts", nparm = dfi, df = dfi, ss = fc.sse - fb.sse, f = fi, p = pi_)
-            if isfinite(pi_) && pi_ < stability_alpha
-                sel = fb; ni = k; ns = 1; mname = "Different intercepts, common slope"
-            else
-                sel = fc; ni = 1; ns = 1; mname = "Common intercept, common slope"
-            end
-        end
-        q = Distributions.quantile(Distributions.TDist(max(sel.pooled_df, 1)), confidence)
-        best = Inf; bestb = ""
-        tmax = isfinite(ct) ? ct : 1e3 * max(tmax_all, 1.0)
-        for j in 1:k
-            a = sel.a[j]; b = sel.b[j]
-            isnan(b) && continue
-            tmin = needpos ? minimum(v for v in ts[findall(==(j), unit)] if v > 0; init = Inf) : 0.0
-            isfinite(tmin) || continue
-            bounds = t -> begin
-                s = sel.sefun(j, gt(t))
-                v1 = gyinv(a + b * gt(t) + q * s); v2 = gyinv(a + b * gt(t) - q * s)
-                (min(v1, v2), max(v1, v2))
-            end
-            for (L, dir) in ((ul, 1), (ll, -1))
-                isfinite(L) || continue
-                c = _crossing_time(t -> dir > 0 ? bounds(t)[2] : bounds(t)[1], L, dir, tmin, tmax)
-                (isfinite(c) && c < best) && (best = c; bestb = units[j])
-            end
-            ni == 1 && ns == 1 && break
-        end
-        stab = StabilityTest(slope_test = slope_test, intercept_test = intercept_test, n_intercepts = ni,
-                             n_slopes = ns, model = mname, expiration = isfinite(best) ? best : NaN,
-                             batch = bestb, alpha = Float64(stability_alpha), confidence = Float64(confidence))
-    end
     return DegradationResult(response = string(y), time = string(time), label = string(label),
                              application = application, y_scale = y_scale, time_scale = time_scale,
                              intercept = intercept, slope = slope, upper_spec = ul, lower_spec = ll,
@@ -4144,6 +4108,71 @@ function degradation(dt::DataTable, y, time; label, upper_spec = nothing, lower_
                              df_error = fit.pooled_df, sse = fit.sse, nparm = fit.nparm, units = units,
                              fitted = fit.fitted, residuals = fit.resid, rows = rows, stability = stab,
                              interval = interval, alpha = Float64(alpha), warnings = warnings)
+end
+
+function _stability_models(yt, tt, times, unit, units, pooled, alpha, confidence, lower, upper,
+                           censor, transform, inverse, scale, display)
+    0 < alpha < 1 && 0.5 < confidence < 1 || throw(ArgumentError("Require 0 < alpha < 1 and 0.5 < confidence < 1."))
+    count_units = length(units)
+    count_units >= 2 || throw(ArgumentError("The stability test needs at least two batches."))
+    choices = (:separate, :parallel, :common)
+    labels = ("Different intercepts, different slopes", "Different intercepts, common slope", "Common intercept, common slope")
+    fits = (_deg_fit(yt, tt, unit, count_units, :different, :different, pooled),
+            _deg_fit(yt, tt, unit, count_units, :different, :common, true),
+            _deg_fit(yt, tt, unit, count_units, :common, :common, true))
+    full, parallel, common = fits
+    all(>(0), full.df) && all(isfinite, full.seb) && full.nparm == 2count_units ||
+        throw(ArgumentError("Stability requires distinct times and residual degrees of freedom for each batch."))
+    function compare(source, larger, smaller)
+        degrees = larger.nparm - smaller.nparm
+        change = max(0.0, smaller.sse - larger.sse)
+        ratio = change == 0 ? 0.0 : change / degrees / (full.sse / full.pooled_df)
+        prob = Distributions.ccdf(FDist(degrees, full.pooled_df), ratio)
+        EffectTest(source = source, nparm = degrees, df = degrees, ss = change, f = ratio, p = prob)
+    end
+    slopes = compare("Slopes", full, parallel)
+    intercepts = compare("Intercepts", parallel, common)
+    joint = compare("Intercepts and slopes", full, common)
+    recommended = slopes.p < alpha ? 1 : intercepts.p < alpha ? 2 : 3
+    selected = display === :auto ? recommended : findfirst(==(display), choices)
+    isnothing(selected) && throw(ArgumentError("Unknown stability model: $display."))
+    start = scale in (:log, :reciprocal) ? minimum(filter(>(0), times)) : 0.0
+    stop = isfinite(censor) ? censor : 1e3 * max(maximum(times), 1.0)
+    stop > start || throw(ArgumentError("Censoring time must be after the start of the time range."))
+    function bounds(model, index, time)
+        scaled = transform(time)
+        center = model.a[index] + model.b[index] * scaled
+        delta = quantile(TDist(model.df[index]), confidence) * model.sefun(index, scaled)
+        low, high = minmax(inverse(center - delta), inverse(center + delta))
+        return low, inverse(center), high
+    end
+    comparisons = NamedTuple[]
+    for (number, model) in enumerate(fits)
+        earliest = Inf
+        batch = ""
+        for index in eachindex(units), (limit, dir, side) in ((upper, 1, 3), (lower, -1, 1))
+            isfinite(limit) || continue
+            crossing = _crossing_time(time -> bounds(model, index, time)[side], limit, dir, start, stop)
+            if crossing < earliest
+                earliest = crossing
+                batch = units[index]
+            end
+        end
+        push!(comparisons, (; model = labels[number], expiration = isfinite(earliest) ? earliest : NaN,
+                             batch, sse = model.sse, df = model.pooled_df))
+    end
+    result = comparisons[selected]
+    horizon = isfinite(result.expiration) ? max(maximum(times), result.expiration * 1.08) : maximum(times)
+    grid = collect(range(start, horizon; length = 121))
+    bands = NamedTuple[]
+    for index in eachindex(units)
+        values = [bounds(fits[selected], index, time) for time in grid]
+        push!(bands, (; time = grid, low = first.(values), fitted = getindex.(values, 2), high = last.(values)))
+    end
+    return fits[selected], StabilityTest(slope_test = slopes, intercept_test = intercepts, joint_test = joint,
+        n_intercepts = selected == 3 ? 1 : count_units, n_slopes = selected == 1 ? count_units : 1,
+        recommended = labels[recommended], model = result.model, expiration = result.expiration,
+        batch = result.batch, alpha = alpha, confidence = confidence, comparisons = comparisons, bands = bands)
 end
 
 """
