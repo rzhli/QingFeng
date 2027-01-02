@@ -63,7 +63,9 @@ function _desktop_guarded_operation(request, op)
     value = try
         _desktop_operation(request,op)
     catch
-        if tracked
+        if tracked && op == "select_row_range"
+            copyto!(table.row_states.selected, before.row_states.selected)
+        elseif tracked
             _desktop_copy_table!(table,before)
             SESSION[].script = script_before
         end

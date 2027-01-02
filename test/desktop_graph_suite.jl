@@ -19,13 +19,21 @@
         request = Dict{String,Any}("op" => "select_row_range", "rows" => [1, 3, 8],
             "table_generation" => payload["table_generation"], "data_version" => payload["data_version"])
         @test QingFeng.desktop_dispatch(request)["ok"] && selected_rows(dt) == [1, 3, 8]
+        marker = dt.row_states.marker
+        undo_count = length(QingFeng._DESKTOP_UNDO)
         for invalid in (Dict("rows" => [2, 99]), Dict("table_generation" => payload["table_generation"] + 1),
-                        Dict("data_version" => payload["data_version"] + 1))
-            @test !QingFeng.desktop_dispatch(merge(request, invalid))["ok"]
+                        Dict("data_version" => payload["data_version"] + 1), Dict("mode" => "invalid"))
+            rejected = QingFeng.desktop_dispatch(merge(request, invalid))
+            @test !rejected["ok"]
             @test selected_rows(dt) == [1, 3, 8]
+            @test dt.row_states.marker === marker
+            @test length(QingFeng._DESKTOP_UNDO) == undo_count
+            meta = rejected["snapshot"]["report"]["nodes"][2]["meta"]
+            @test haskey(meta, "interactive") && meta["interactive"]["selected"] == dt.row_states.selected
         end
         @test QingFeng.desktop_dispatch(merge(request, Dict("rows" => Int[])))["ok"]
         @test isempty(selected_rows(dt))
+        @test length(QingFeng._DESKTOP_UNDO) == undo_count + 1
         QingFeng._desktop_clear_report!()
         @test !QingFeng.desktop_dispatch(request)["ok"] && isempty(selected_rows(dt))
     end
